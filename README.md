@@ -53,6 +53,48 @@ GitHub Issue (labeled "factory")
 # https://github.com/users/ronakforcast/projects/1
 ```
 
+## Local multi-repo dashboard
+
+The read-only static dashboard can aggregate jobs from registered local checkouts. It does not run factory stages or perform writes in those repositories.
+
+Create `factory/repos.json` as a JSON array. Each entry has exactly two fields: `name`, a non-empty display name, and `path`, a non-empty path resolved with `new URL(path, document.baseURI)` relative to `factory/dashboard.html`.
+
+```json
+[
+  { "name": "Alpha", "path": ".." },
+  { "name": "Beta", "path": "../../beta" }
+]
+```
+
+A `path` can identify either a repository checkout (jobs are read from `<path>/factory/jobs/`) or a jobs directory itself (jobs are read directly from `<path>/`). The checkout form is tried first. For example, the Beta entry above can instead be:
+
+```json
+{ "name": "Beta", "path": "../../beta/factory/jobs" }
+```
+
+Serve the common ancestor of every registered path so all dashboard files remain beneath one HTTP server root:
+
+```text
+factory-board/                 # run the server here
+├── alpha/
+│   └── factory/
+│       ├── dashboard.html
+│       ├── repos.json
+│       └── jobs/
+└── beta/
+    └── factory/
+        └── jobs/
+```
+
+```bash
+cd factory-board
+python3 -m http.server 8000
+```
+
+Open `http://localhost:8000/alpha/factory/dashboard.html`. The browser refreshes the board every two seconds. An unavailable repository produces a banner without hiding jobs from healthy repositories.
+
+The registry is optional. If `factory/repos.json` is absent, the dashboard reads only its existing relative `jobs/` directory and keeps the single-repository card appearance without repository labels. When a registry is present it is authoritative, so include the current checkout explicitly.
+
 ## Commands
 
 | Command | What it does |

@@ -107,4 +107,8 @@ factory/
   bin/gate                    runs checks.sh in a job's worktree → round-N/checks.md
   bin/route                   risk + surfaces → the job's reviewers and models
   dashboard.html              the board
+  repos.json                 optional read-only registry of local checkouts
 ```
+
+Serve the static dashboard from the registered checkouts' common ancestor to
+aggregate their job state on one board; it does not run jobs in those checkouts.
