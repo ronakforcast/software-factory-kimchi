@@ -1,0 +1,204 @@
+name: Factory Board Sync
+
+on:
+  issues:
+    types: [opened, labeled, unlabeled, closed, reopened]
+  pull_request:
+    types: [opened, closed, converted_to_draft, ready_for_review]
+
+env:
+  PROJECT_NUMBER: 1
+  PROJECT_OWNER: ronakforcast
+
+jobs:
+  sync-to-board:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get project data
+        env:
+          GH_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+        run: |
+          # Get project ID
+          PROJECT_ID=$(gh api graphql -f query='
+            query {
+              user(login: "'"$PROJECT_OWNER"'") {
+                projectV2(number: '"$PROJECT_NUMBER"') {
+                  id
+                  field(name: "Status") {
+                    ... on ProjectV2SingleSelectField {
+                      id
+                      options {
+                        id
+                        name
+                      }
+                    }
+                  }
+                }
+              }
+            }' --jq '.data.user.projectV2.id')
+          
+          echo "PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
+          
+          # Get status field and options
+          gh api graphql -f query='
+            query {
+              user(login: "'"$PROJECT_OWNER"'") {
+                projectV2(number: '"$PROJECT_NUMBER"') {
+                  field(name: "Status") {
+                    ... on ProjectV2SingleSelectField {
+                      id
+                      options {
+                        id
+                        name
+                      }
+                    }
+                  }
+                }
+              }
+            }' --jq '.data.user.projectV2.field' > /tmp/field.json
+          
+          echo "FIELD_ID=$(jq -r '.id' /tmp/field.json)" >> $GITHUB_ENV
+          echo "STATUS_INTAKE=$(jq -r '.options[] | select(.name=="Intake") | .id' /tmp/field.json)" >> $GITHUB_ENV
+          echo "STATUS_NEEDS_HUMAN=$(jq -r '.options[] | select(.name=="Needs Human") | .id' /tmp/field.json)" >> $GITHUB_ENV
+          echo "STATUS_DONE=$(jq -r '.options[] | select(.name=="Done") | .id' /tmp/field.json)" >> $GITHUB_ENV
+
+      - name: Add issue to project (on factory label)
+        if: >
+          github.event_name == 'issues' && 
+          (github.event.action == 'opened' || github.event.action == 'labeled') &&
+          contains(github.event.issue.labels.*.name, 'factory')
+        env:
+          GH_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+        run: |
+          ITEM_ID=$(gh api graphql -f query='
+            mutation {
+              addProjectV2ItemById(input: {
+                projectId: "'"$PROJECT_ID"'"
+                contentId: "'"${{ github.event.issue.node_id }}"'"
+              }) {
+                item { id }
+              }
+            }' --jq '.data.addProjectV2ItemById.item.id')
+          
+          # Set status to Intake
+          gh api graphql -f query='
+            mutation {
+              updateProjectV2ItemFieldValue(input: {
+                projectId: "'"$PROJECT_ID"'"
+                itemId: "'"$ITEM_ID"'"
+                fieldId: "'"$FIELD_ID"'"
+                value: {singleSelectOptionId: "'"$STATUS_INTAKE"'"}
+              }) {
+                projectV2Item { id }
+              }
+            }'
+          echo "✓ Added issue #${{ github.event.issue.number }} to project in Intake"
+
+      - name: Move to Needs Human (on factory:needs-human label)
+        if: >
+          github.event_name == 'issues' && 
+          github.event.action == 'labeled' &&
+          github.event.label.name == 'factory:needs-human'
+        env:
+          GH_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+        run: |
+          # Find item in project
+          ITEM_ID=$(gh api graphql -f query='
+            query {
+              user(login: "'"$PROJECT_OWNER"'") {
+                projectV2(number: '"$PROJECT_NUMBER"') {
+                  items(first: 100) {
+                    nodes {
+                      id
+                      content {
+                        ... on Issue {
+                          number
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }' --jq '.data.user.projectV2.items.nodes[] | select(.content.number == ${{ github.event.issue.number }}) | .id')
+          
+          if [ -n "$ITEM_ID" ]; then
+            gh api graphql -f query='
+              mutation {
+                updateProjectV2ItemFieldValue(input: {
+                  projectId: "'"$PROJECT_ID"'"
+                  itemId: "'"$ITEM_ID"'"
+                  fieldId: "'"$FIELD_ID"'"
+                  value: {singleSelectOptionId: "'"$STATUS_NEEDS_HUMAN"'"}
+                }) {
+                  projectV2Item { id }
+                }
+              }'
+            echo "✓ Moved issue #${{ github.event.issue.number }} to Needs Human"
+          fi
+
+      - name: Move to Done (on close)
+        if: >
+          (github.event_name == 'issues' && github.event.action == 'closed') ||
+          (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged)
+        env:
+          GH_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" == "issues" ]; then
+            CONTENT_ID="${{ github.event.issue.node_id }}"
+            NUM="${{ github.event.issue.number }}"
+          else
+            CONTENT_ID="${{ github.event.pull_request.node_id }}"
+            NUM="${{ github.event.pull_request.number }}"
+          fi
+          
+          ITEM_ID=$(gh api graphql -f query='
+            query {
+              user(login: "'"$PROJECT_OWNER"'") {
+                projectV2(number: '"$PROJECT_NUMBER"') {
+                  items(first: 100) {
+                    nodes {
+                      id
+                      content {
+                        ... on Issue { number }
+                        ... on PullRequest { number }
+                      }
+                    }
+                  }
+                }
+              }
+            }' --jq ".data.user.projectV2.items.nodes[] | select(.content.number == $NUM) | .id")
+          
+          if [ -n "$ITEM_ID" ]; then
+            gh api graphql -f query='
+              mutation {
+                updateProjectV2ItemFieldValue(input: {
+                  projectId: "'"$PROJECT_ID"'"
+                  itemId: "'"$ITEM_ID"'"
+                  fieldId: "'"$FIELD_ID"'"
+                  value: {singleSelectOptionId: "'"$STATUS_DONE"'"}
+                }) {
+                  projectV2Item { id }
+                }
+              }'
+            echo "✓ Moved #$NUM to Done"
+          fi
+
+      - name: Add PR to project
+        if: github.event_name == 'pull_request' && github.event.action == 'opened'
+        env:
+          GH_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+        run: |
+          # Check if PR closes a factory issue
+          BODY="${{ github.event.pull_request.body }}"
+          if echo "$BODY" | grep -qiE "(closes|fixes|resolves)\s*#[0-9]+"; then
+            gh api graphql -f query='
+              mutation {
+                addProjectV2ItemById(input: {
+                  projectId: "'"$PROJECT_ID"'"
+                  contentId: "'"${{ github.event.pull_request.node_id }}"'"
+                }) {
+                  item { id }
+                }
+              }'
+            echo "✓ Added PR #${{ github.event.pull_request.number }} to project"
+          fi

@@ -1,0 +1,146 @@
+# Software Factory (Kimchi)
+
+An AI-powered issue-to-PR pipeline. Label a GitHub issue with `factory`, run `/factory run` in Kimchi, and watch it build.
+
+## Pipeline
+
+```
+GitHub Issue (labeled "factory")
+       │
+       ▼
+   ┌────────┐  ergo-1.0
+   │ Intake │────────────→ Accept/Reject/Needs-Info
+   └────────┘
+       │
+       ▼
+   ┌────────┐  kimi-k3.1-pro
+   │  Spec  │────────────→ spec.md
+   └────────┘
+       │
+       ▼
+   ┌────────┐  kimi-k3.1-pro
+   │ Build  │────────────→ Code + PR
+   └────────┘
+       │
+       ▼
+   ┌────────┐  checks.sh
+   │  Gate  │────────────→ Lint/Test/Build
+   └────────┘
+       │
+       ▼
+   ┌────────┐  glm-5.3 / glm-5.3-flash
+   │ Review │────────────→ Code/Security/UX/UI
+   └────────┘
+       │
+       ▼
+   ┌────────┐  kimi-k3.1-pro
+   │Approve │────────────→ Merge or Escalate
+   └────────┘
+       │
+       ▼
+   Merged PR ✓
+```
+
+## Quick Start
+
+```bash
+# 1. Create a GitHub issue, add label "factory"
+
+# 2. In Kimchi Studio:
+/factory run
+
+# 3. Watch the board:
+# https://github.com/users/ronakforcast/projects/1
+```
+
+## Commands
+
+| Command | What it does |
+|---------|--------------|
+| `/factory run` | Process all queued `factory` issues |
+| `/factory run 5` | Process issue #5 specifically |
+| `/factory <feedback>` | Give feedback on current job |
+
+## GitHub Board
+
+**Live board**: https://github.com/users/ronakforcast/projects/1
+
+| Column | Meaning |
+|--------|---------|
+| Intake | Factory is analyzing the issue |
+| Spec | Writing specification |
+| Build | Implementing code |
+| Review | Code review in progress |
+| Needs Human | **Your turn** - merge PR or give feedback |
+| Done | Merged or rejected |
+
+## Setup for New Projects
+
+To use this factory in another repo:
+
+1. **Copy the factory files:**
+   ```bash
+   cp -r .kimchi /path/to/your-repo/
+   cp -r factory /path/to/your-repo/
+   cp .github/workflows/factory-board.yml /path/to/your-repo/.github/workflows/
+   ```
+
+2. **Create labels:**
+   ```bash
+   cd /path/to/your-repo
+   gh label create factory --color 5319E7
+   gh label create factory:needs-info --color FBCA04
+   gh label create factory:needs-human --color D93F0B
+   ```
+
+3. **Add PROJECT_TOKEN secret** (see below)
+
+4. **Edit `factory/checks.sh`** with your repo's test commands
+
+## Setup PROJECT_TOKEN
+
+The GitHub Action needs a token with `project` scope:
+
+1. Go to https://github.com/settings/tokens?type=beta
+2. Click **Generate new token**
+3. Name: `Factory Board`
+4. Expiration: 90 days (or longer)
+5. Repository access: Select your repos
+6. Permissions:
+   - **Repository**: Issues (Read/Write), Pull requests (Read/Write)
+   - **Organization**: Projects (Read/Write) — or **Account**: Projects if personal
+7. Generate and copy the token
+8. In your repo: Settings → Secrets → Actions → New secret
+   - Name: `PROJECT_TOKEN`
+   - Value: paste the token
+
+## Models Used
+
+| Agent | Model | Purpose |
+|-------|-------|---------|
+| Intake | ergo-1.0 | Reasoning, scope decisions |
+| Spec Writer | kimi-k3.1-pro | Architecture, planning |
+| Builder | kimi-k3.1-pro | Implementation |
+| Code Reviewer | glm-5.3-flash | Fast code review |
+| Security Reviewer | glm-5.3 | Deep security analysis |
+| UX Reviewer | glm-5.3-flash | UX review |
+| UI Reviewer | glm-5.3-flash | UI review |
+| Approver | kimi-k3.1-pro | Final decision |
+
+## File Structure
+
+```
+.kimchi/
+  skills/factory/SKILL.md    # Orchestrator
+  agents/                    # Agent definitions
+.github/workflows/
+  factory-board.yml          # Auto-sync to GitHub Projects
+factory/
+  config.json                # Settings
+  checks.sh                  # Your test/lint/build commands
+  bin/job, gate, route       # Pipeline scripts
+```
+
+## License
+
+MIT
