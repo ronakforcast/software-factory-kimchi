@@ -79,36 +79,78 @@ def update_status(item_id, status_option_id):
     
     return run_gh(["api", "graphql", "-f", f"query={mutation}"])
 
+def close_rejected_issue(issue):
+    """Close an issue that was rejected, so Done status is accurate."""
+    # Check if already closed
+    result = run_gh(["issue", "view", str(issue), "--json", "state", "--jq", ".state"])
+    if result == "CLOSED":
+        return
+
+    # Read rejection reason if available
+    import os
+    repo = subprocess.run(["git", "rev-parse", "--show-toplevel"],
+                         capture_output=True, text=True).stdout.strip()
+    jobs_dir = os.path.join(repo, "factory", "jobs")
+    rejection_msg = "This issue was rejected by the factory."
+    for job_id in os.listdir(jobs_dir):
+        job_path = os.path.join(jobs_dir, job_id, "job.json")
+        if not os.path.exists(job_path):
+            continue
+        with open(job_path) as f:
+            job = json.load(f)
+        if job.get("issue") == issue:
+            # Try to find rejection reason
+            for fname in ["rejection.md", "intake.md"]:
+                fpath = os.path.join(jobs_dir, job_id, fname)
+                if os.path.exists(fpath):
+                    with open(fpath) as f:
+                        content = f.read()
+                    # Get first few lines as summary
+                    lines = [l for l in content.split("\n") if l.strip() and not l.startswith("DECISION") and not l.startswith("RISK") and not l.startswith("SURFACES") and not l.startswith("RESCOPED")]
+                    if lines:
+                        rejection_msg = "\n".join(lines[:5])
+                    break
+            break
+
+    comment = f"🚫 **Rejected by factory**\n\n{rejection_msg}\n\nTo resubmit, create a new issue addressing the concerns above."
+    run_gh(["issue", "close", str(issue), "--comment", comment])
+    print(f"  Closed rejected issue #{issue}")
+
 def sync_job(job_id):
     """Sync a single job's stage to the board."""
     import os
-    repo = subprocess.run(["git", "rev-parse", "--show-toplevel"], 
+    repo = subprocess.run(["git", "rev-parse", "--show-toplevel"],
                          capture_output=True, text=True).stdout.strip()
     job_path = os.path.join(repo, "factory", "jobs", job_id, "job.json")
-    
+
     if not os.path.exists(job_path):
         print(f"Job not found: {job_id}", file=sys.stderr)
         return False
-    
+
     with open(job_path) as f:
         job = json.load(f)
-    
+
     issue = job["issue"]
     stage = job["stage"]
-    
+
     status_id = STAGE_TO_STATUS.get(stage)
     if not status_id:
         print(f"Unknown stage: {stage}", file=sys.stderr)
         return False
-    
+
     items = get_project_items()
     item_id = items.get(issue)
-    
+
     if not item_id:
         print(f"Issue #{issue} not in project board", file=sys.stderr)
         return False
-    
+
     update_status(item_id, status_id)
+
+    # Close rejected issues so Done status is accurate
+    if stage == "rejected":
+        close_rejected_issue(issue)
+
     print(f"#{issue} → {stage}")
     return True
 
@@ -145,6 +187,11 @@ def sync_all():
             continue
         
         update_status(item_id, status_id)
+
+        # Close rejected issues so Done status is accurate
+        if stage == "rejected":
+            close_rejected_issue(issue)
+
         print(f"#{issue} → {stage}")
 
 if __name__ == "__main__":

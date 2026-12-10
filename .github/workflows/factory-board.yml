@@ -196,9 +196,52 @@ jobs:
             }'
           echo "✓ Added issue #${{ github.event.issue.number }} to project in Intake"
 
+      - name: Move to Intake/waiting (on factory:needs-info label)
+        if: >
+          github.event_name == 'issues' &&
+          github.event.action == 'labeled' &&
+          github.event.label.name == 'factory:needs-info'
+        env:
+          GH_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+        run: |
+          # Find item in project
+          ITEM_ID=$(gh api graphql -f query='
+            query {
+              user(login: "'"$PROJECT_OWNER"'") {
+                projectV2(number: '"$PROJECT_NUMBER"') {
+                  items(first: 100) {
+                    nodes {
+                      id
+                      content {
+                        ... on Issue {
+                          number
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }' --jq '.data.user.projectV2.items.nodes[] | select(.content.number == ${{ github.event.issue.number }}) | .id')
+
+          if [ -n "$ITEM_ID" ]; then
+            # Keep in Intake but the label shows it's waiting for info
+            gh api graphql -f query='
+              mutation {
+                updateProjectV2ItemFieldValue(input: {
+                  projectId: "'"$PROJECT_ID"'"
+                  itemId: "'"$ITEM_ID"'"
+                  fieldId: "'"$FIELD_ID"'"
+                  value: {singleSelectOptionId: "'"$STATUS_INTAKE"'"}
+                }) {
+                  projectV2Item { id }
+                }
+              }'
+            echo "✓ Issue #${{ github.event.issue.number }} marked needs-info (stays in Intake with label)"
+          fi
+
       - name: Move to Needs Human (on factory:needs-human label)
         if: >
-          github.event_name == 'issues' && 
+          github.event_name == 'issues' &&
           github.event.action == 'labeled' &&
           github.event.label.name == 'factory:needs-human'
         env:
@@ -222,7 +265,7 @@ jobs:
                 }
               }
             }' --jq '.data.user.projectV2.items.nodes[] | select(.content.number == ${{ github.event.issue.number }}) | .id')
-          
+
           if [ -n "$ITEM_ID" ]; then
             gh api graphql -f query='
               mutation {
