@@ -21,8 +21,35 @@ Add your project's test, lint, and build commands to `factory/checks.sh`.
 `/factory run` builds every open GitHub issue labeled `factory` through
 intake → spec → build → gate → review → approve, one PR per issue. State is in
 `factory/jobs/` (gitignored); `factory/bin/job` is its only writer. Checks:
-`factory/checks.sh`. Dashboard: `cd factory && python3 -m http.server`, then
-open http://localhost:8000/dashboard.html.
+`factory/checks.sh`.
+
+### Using GitHub as Your Board (No localhost needed!)
+
+Instead of running a local dashboard, use GitHub's built-in views:
+
+1. **Issues Board**: https://github.com/ronakforcast/software-factory-kimchi/issues
+   - Filter by label: `factory`, `factory:needs-info`, `factory:needs-human`
+   
+2. **Pull Requests**: https://github.com/ronakforcast/software-factory-kimchi/pulls
+   - Each job creates a PR with "Closes #N"
+   - Draft = in progress, Ready = needs review/approval
+
+3. **GitHub Projects** (optional): Create a project board and add automation:
+   - Go to: https://github.com/ronakforcast/software-factory-kimchi/projects
+   - Create new project → Board view
+   - Add columns: Intake | Spec | Build | Review | Needs Human | Done
+   - Add automation: auto-add issues with `factory` label
+
+**Label meanings:**
+- `factory` = queued for the factory to process
+- `factory:needs-info` = waiting for author to answer a question
+- `factory:needs-human` = needs your decision (merge PR to approve, or give feedback)
+
+**Quick status check:**
+```bash
+gh issue list --label factory
+gh pr list --state open
+```
 
 Each job works in its own git worktree, a full checkout of the repo at
 `.worktrees/<job-id>` (gitignored). A tool run from the repo root that doesn't
