@@ -5,6 +5,8 @@ on:
     types: [opened, labeled, unlabeled, closed, reopened]
   pull_request:
     types: [opened, closed, converted_to_draft, ready_for_review]
+  issue_comment:
+    types: [created, edited]
 
 env:
   PROJECT_NUMBER: 1
@@ -61,6 +63,106 @@ jobs:
           echo "STATUS_INTAKE=$(jq -r '.options[] | select(.name=="Intake") | .id' /tmp/field.json)" >> $GITHUB_ENV
           echo "STATUS_NEEDS_HUMAN=$(jq -r '.options[] | select(.name=="Needs Human") | .id' /tmp/field.json)" >> $GITHUB_ENV
           echo "STATUS_DONE=$(jq -r '.options[] | select(.name=="Done") | .id' /tmp/field.json)" >> $GITHUB_ENV
+
+          # Get the Cost field, creating it as text when it doesn't exist
+          gh api graphql -F owner="$PROJECT_OWNER" -F number="$PROJECT_NUMBER" -f query='
+            query($owner: String!, $number: Int!) {
+              user(login: $owner) {
+                projectV2(number: $number) {
+                  field(name: "Cost") {
+                    ... on ProjectV2Field {
+                      id
+                      dataType
+                    }
+                  }
+                }
+              }
+            }' --jq '.data.user.projectV2.field' > /tmp/cost-field.json
+
+          COST_FIELD_ID=$(jq -r '.id // empty' /tmp/cost-field.json)
+          if [ -z "$COST_FIELD_ID" ]; then
+            gh api graphql -F projectId="$PROJECT_ID" -f query='
+              mutation($projectId: ID!) {
+                createProjectV2Field(input: {projectId: $projectId, name: "Cost", dataType: TEXT}) {
+                  projectV2Field {
+                    ... on ProjectV2Field {
+                      id
+                      dataType
+                    }
+                  }
+                }
+              }' --jq '.data.createProjectV2Field.projectV2Field' > /tmp/cost-field.json
+            COST_FIELD_ID=$(jq -r '.id // empty' /tmp/cost-field.json)
+          elif [ "$(jq -r '.dataType' /tmp/cost-field.json)" != "TEXT" ]; then
+            echo "Project field Cost exists but is not a text field"
+            exit 1
+          fi
+          echo "COST_FIELD_ID=$COST_FIELD_ID" >> $GITHUB_ENV
+
+      - name: Sync cost from trusted issue comment
+        if: >
+          github.event_name == 'issue_comment' &&
+          (github.event.action == 'created' || github.event.action == 'edited') &&
+          !github.event.issue.pull_request &&
+          startsWith(github.event.comment.body, '<!-- factory:cost -->')
+        env:
+          GH_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_ID: ${{ github.event.issue.node_id }}
+        run: |
+          FIRST_LINE="${COMMENT_BODY%%$'\n'*}"
+          COST="${COMMENT_BODY#*$'\n'}"
+          if [ "$FIRST_LINE" != "<!-- factory:cost -->" ] || [[ ! "$COST" =~ ^\$[0-9]+\.[0-9]{2}$ ]]; then
+            exit 0
+          fi
+
+          if ! PERMISSION=$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${COMMENT_AUTHOR}/permission" --jq '.permission'); then
+            echo "Could not verify comment author's repository permission; skipping cost sync"
+            exit 0
+          fi
+          if [ "$PERMISSION" != "admin" ] && [ "$PERMISSION" != "write" ]; then
+            echo "Comment author lacks write permission; skipping cost sync"
+            exit 0
+          fi
+
+          gh api graphql -F owner="$PROJECT_OWNER" -F number="$PROJECT_NUMBER" -f query='
+            query($owner: String!, $number: Int!) {
+              user(login: $owner) {
+                projectV2(number: $number) {
+                  items(first: 100) {
+                    nodes {
+                      id
+                      content {
+                        ... on Issue {
+                          number
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }' > /tmp/cost-items.json
+          ITEM_ID=$(jq -r --argjson issue_number "$ISSUE_NUMBER" \
+            'first(.data.user.projectV2.items.nodes[] | select(.content.number == $issue_number) | .id) // empty' \
+            /tmp/cost-items.json)
+          if [ -z "$ITEM_ID" ]; then
+            exit 0
+          fi
+
+          gh api graphql -F projectId="$PROJECT_ID" -F itemId="$ITEM_ID" -F fieldId="$COST_FIELD_ID" -F cost="$COST" -f query='
+            mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $cost: String!) {
+              updateProjectV2ItemFieldValue(input: {
+                projectId: $projectId
+                itemId: $itemId
+                fieldId: $fieldId
+                value: {text: $cost}
+              }) {
+                projectV2Item { id }
+              }
+            }'
 
       - name: Add issue to project (on factory label)
         if: >

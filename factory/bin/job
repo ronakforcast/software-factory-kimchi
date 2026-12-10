@@ -37,6 +37,7 @@ CONFIG = json.loads((FACTORY / "config.json").read_text())
 LABELS = CONFIG["labels"]
 BASE = CONFIG["base_branch"]
 MARKER = "<!-- factory -->"
+COST_MARKER = "<!-- factory:cost -->"
 
 TRANSITIONS = {
     "intake": {"needs-info", "rejected", "spec"},
@@ -232,6 +233,25 @@ def replied_since_question(issue):
 
 def comment(kind, number, body):
     gh(kind, "comment", str(number), "--body", f"{MARKER}\n{body}")
+
+
+def publish_cost(job):
+    """Best-effort publication of the rounded cost for the board workflow."""
+    amount = f"${job['cost_usd']:.2f}"
+    if job.get("cost_last_published") == amount:
+        return
+    body = f"{COST_MARKER}\n{amount}"
+    try:
+        if job.get("cost_comment_id"):
+            gh_json("api", f"repos/{{owner}}/{{repo}}/issues/comments/{job['cost_comment_id']}",
+                    "-X", "PATCH", "-f", f"body={body}")
+        else:
+            created = gh_json("api", f"repos/{{owner}}/{{repo}}/issues/{job['issue']}/comments",
+                              "-X", "POST", "-f", f"body={body}")
+            job["cost_comment_id"] = created["id"]
+        job["cost_last_published"] = amount
+    except (Refused, OSError, ValueError, KeyError, TypeError) as e:
+        print(f"job: warning: couldn't publish cost for {job['id']}: {e}", file=sys.stderr)
 
 
 def label(kind, number, add=None, remove=None):
@@ -511,6 +531,7 @@ def advance(job, stage):
 
     job["stage"] = stage
     job["ended"] = now() if stage in TERMINAL | WAITING else None
+    publish_cost(job)
     return job
 
 
@@ -711,6 +732,7 @@ def main(argv):
             cmd_agents(sync(resolve(args[0])), args[1])
         elif cmd == "sync" and len(args) == 1:
             job = sync(resolve(args[0]))
+            publish_cost(job)
             save(job)
             reviews = " ".join(f"{k}:{v}" for k, v in job["reviews"].items())
             print(f"{job['id']}: {job['stage']} round {job['round']} gate {job['gate'] or '-'} {reviews}".rstrip())

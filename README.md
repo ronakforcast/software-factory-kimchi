@@ -74,6 +74,8 @@ GitHub Issue (labeled "factory")
 | Needs Human | **Your turn** - merge PR or give feedback |
 | Done | Merged or rejected |
 
+Factory issues also have a **Cost** text field, displayed in USD (for example, `$1.23`). The local factory publishes its API-equivalent job cost as the job advances, and the board workflow refreshes the field from the resulting issue comment.
+
 ## Setup for New Projects
 
 To use this factory in another repo:
