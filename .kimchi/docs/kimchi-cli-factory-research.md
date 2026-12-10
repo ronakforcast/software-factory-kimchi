@@ -1,0 +1,81 @@
+# Kimchi CLI Research for Factory Automation
+
+Source: https://docs.kimchi.dev/docs/kimchi-cli.md, coding-headless.md, coding-ferment-reference.md, model-router.md, coding-workspaces-api.md
+
+## Headless mode (the factory's execution engine)
+
+```bash
+kimchi -p "prompt" --model provider/id[:thinking] --thinking high
+```
+
+- `-p` / `--print`: process prompt, write answer to stdout, exit
+- Exit codes: 0 = finished (NOT necessarily succeeded), 74 = provider failed after retries, other = error
+- **Always verify artifacts** - exit 0 doesn't mean the task happened
+
+## Key flags for factory agents
+
+| Flag | Factory use |
+|------|-------------|
+| `--model provider/id[:thinking]` | Per-stage model selection |
+| `--thinking off..max` | Reasoning effort per stage |
+| `--append-system-prompt "..."` | Inject stage-specific instructions |
+| `--mcp-config /path` | Per-job MCP tools |
+| `--deny-tool "web_fetch,curl"` | Restrict stage capabilities |
+| `--allow-tool "bash"` | Allow specific tools |
+| `--session-dir <dir>` | Factory-controlled transcript location |
+| `--no-session` | Ephemeral runs |
+| `--name "job-stage"` | Named sessions |
+| `--resume <id>` / `--session <partial>` | Resume after crash |
+| `--continue` | Resume most recent |
+| `--approve` | Trust directory for one run |
+| `--plan` | Read-only planning |
+| `--ferment-oneshot` | Full autonomous ferment |
+| `--mode json\|rpc` | Protocol streams (tool builders) |
+
+## Environment variables
+
+| Var | Use |
+|-----|-----|
+| `KIMCHI_API_KEY` | Auth for headless |
+| `KIMCHI_PERMISSIONS=default\|plan\|auto\|yolo` | Permission mode |
+| `KIMCHI_TAGS=job:003,stage:build` | Cost attribution per job |
+| `KIMCHI_TELEMETRY_ENABLED=0` | Quiet CI runs |
+| `KIMCHI_NO_UPDATE_CHECK=1` | No update probe |
+| `KIMCHI_ACTIVE_FERMENT=<id>` | Attach ferment at startup |
+| `KIMCHI_REGION=us\|eu` | Region |
+
+## Auto model routing
+
+- Model name `auto` routes each request to the best model
+- Default for new sessions
+- No markup; billed at the picked model's rate
+- **Factory can use `--model auto` for any stage**
+
+## Ferment headless
+
+```bash
+KIMCHI_PERMISSIONS=auto kimchi -p "<task>" --ferment-oneshot
+```
+
+- Creates ferment, scopes automatically, executes without prompts
+- Always exits terminal (complete or abandoned)
+- State file: `.kimchi/ferments/<uuid>.json` (stable schema, inspectable)
+- `KIMCHI_ACTIVE_FERMENT=<id>` attaches at startup
+
+## Remote Workspaces API
+
+- Base: `https://api.cast.ai/ai-optimizer/v1beta/organizations/{orgId}/workspaces`
+- Auth: `X-API-Key` header
+- Create with spec: resources, dependencies, egressPolicy, initScript, files, secretMappings
+- Templates for reusable config
+- Sessions/events/usage/cost endpoints
+- Delete after use
+
+## Implications for factory issues
+
+- **#3 Ferment**: Real integration possible via `--ferment-oneshot` + `KIMCHI_ACTIVE_FERMENT` + state file
+- **#4 Auto-router**: `--model auto` - trivial
+- **#7 Secure workspaces**: Workspaces API - buildable
+- **#8 Progress**: `--session-dir` per job → parse JSONL transcripts for tool calls
+- **#11 Retry**: Exit code 74 = provider failure → retry with backoff
+- **#18 MCP**: `--mcp-config` per job

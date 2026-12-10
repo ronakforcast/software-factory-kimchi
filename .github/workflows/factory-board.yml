@@ -77,9 +77,10 @@ jobs:
                   }
                 }
               }
-            }' --jq '.data.user.projectV2.field' > /tmp/cost-field.json
+            }' --jq '.data.user.projectV2.field' > /tmp/cost-field.json || true
 
-          COST_FIELD_ID=$(jq -r '.id // empty' /tmp/cost-field.json)
+          # A missing field makes gh exit non-zero; tolerate it so we can create it
+          COST_FIELD_ID=$(jq -r '.id // empty' /tmp/cost-field.json 2>/dev/null)
           if [ -z "$COST_FIELD_ID" ]; then
             gh api graphql -F projectId="$PROJECT_ID" -f query='
               mutation($projectId: ID!) {
