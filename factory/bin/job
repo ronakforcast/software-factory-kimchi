@@ -12,6 +12,7 @@ Usage:
   job advance <job> <stage>      move a job to <stage>, or refuse
   job retry <job> <stage> [--target <name>] <error>
                                  retry an execution failure, waiting before RETRY
+  job phase <job> complete       checkpoint the active phase and activate the next one
   job merge <job>                APPROVE → sync with the base branch, gate, merge the PR
   job feedback <job>             needs-human → build, with your feedback (stdin) as feedback-<k>.md
   job reject <job>               needs-info or needs-human → rejected, with your reason (stdin) as rejection.md
@@ -193,6 +194,34 @@ def round_dir(job, n=None):
 
 def reviewers(job):
     return list(job["agents"]["reviewers"])
+
+
+def planned_phases(spec_path):
+    """Titles from an ordered ## Phases list, stopping at the next H2."""
+    body = section(spec_path, "Phases")
+    require(body is not None, "high-risk spec.md needs a ## Phases section")
+    entries = []
+    for line in body.splitlines():
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"(\d+)\.\s+(\S.*)", line)
+        require(match, "## Phases must contain only numbered, non-empty phase titles")
+        entries.append((int(match.group(1)), match.group(2).strip()))
+    require(2 <= len(entries) <= 5, "## Phases needs 2–5 entries")
+    require([n for n, _ in entries] == list(range(1, len(entries) + 1)),
+            "## Phases entries must be numbered consecutively from 1")
+    return [title for _, title in entries]
+
+
+def require_phases_complete(job):
+    phases = job.get("phases") or []
+    current = job.get("current_phase", 0)
+    if not phases or (current == 0 and all(p.get("status") == "completed" for p in phases)):
+        return
+    index = current - 1 if 1 <= current <= len(phases) else next(
+        (i for i, phase in enumerate(phases) if phase.get("status") != "completed"), 0)
+    phase = phases[index]
+    require(False, f"phase {index + 1} is incomplete: {phase.get('title', '(untitled)')}")
 
 
 # ---- Issue → issue.md ------------------------------------------------------
@@ -467,11 +496,20 @@ def advance(job, stage, execution_exhaustion=False):
 
     elif old == "spec":
         require((d / "spec.md").exists(), "spec.md doesn't exist")
+        if (job.get("intake") or {}).get("risk") == "high":
+            titles = planned_phases(d / "spec.md")
+            job["phases"] = [{"title": title, "status": "active" if i == 0 else "pending"}
+                             for i, title in enumerate(titles)]
+            job["current_phase"] = 1
+        else:
+            job["phases"] = []
+            job["current_phase"] = 0
         next_round(job)
 
     elif old == "build" and stage == "gate":
         status = first_line(d / "build.md")
         require(status == "STATUS: READY", f"build.md starts with {status!r}, not STATUS: READY")
+        require_phases_complete(job)
         require(not git(job, "status", "--porcelain").stdout.strip(), "the worktree has uncommitted changes")
         require(int(git(job, "rev-list", "--count", f"origin/{BASE}..HEAD").stdout) > 0,
                 f"{job['branch']} has no commits on top of origin/{BASE}")
@@ -676,6 +714,7 @@ def cmd_create(number):
         "stage": "intake", "round": 0, "round_limit": CONFIG["max_rounds"],
         "intake": None, "agents": None, "gate": None, "reviews": {},
         "retries": [], "retry_active": {},
+        "phases": [], "current_phase": 0,
         "cost_usd": 0.0, "tokens_total": 0, "started": now(), "ended": None,
     }
     write_issue_md(job)
@@ -728,6 +767,27 @@ def cmd_queue():
             rows.append(("hold",) + row[1:4] + (f"concurrency {CONCURRENCY} reached",))
     for row in rows + other_rows:
         print("\t".join(str(c) for c in row))
+
+
+def cmd_phase(job, action):
+    require(action == "complete", "the only phase action is `complete`")
+    require(job["stage"] == "build", f"{job['id']} is in {job['stage']}, not build")
+    phases = job.get("phases") or []
+    require(phases, f"{job['id']} has no phases")
+    current = job.get("current_phase", 0)
+    require(1 <= current <= len(phases) and phases[current - 1].get("status") == "active",
+            f"{job['id']} has no active phase")
+    completed = phases[current - 1]
+    completed["status"] = "completed"
+    if current < len(phases):
+        phases[current]["status"] = "active"
+        job["current_phase"] = current + 1
+        progress = f"next: phase {current + 1}/{len(phases)}: {phases[current]['title']}"
+    else:
+        job["current_phase"] = 0
+        progress = "all phases complete"
+    save(job)
+    print(f"{job['id']}: completed phase {current}/{len(phases)}: {completed['title']}; {progress}")
 
 
 def cmd_merge(job):
@@ -835,6 +895,8 @@ def main(argv):
             print(f"{job['id']}: {job['stage']} (round {job['round']})")
         elif cmd == "retry" and args:
             cmd_retry_args(args)
+        elif cmd == "phase" and len(args) == 2:
+            cmd_phase(resolve(args[0]), args[1])
         elif cmd == "merge" and len(args) == 1:
             cmd_merge(resolve(args[0]))
         elif cmd == "feedback" and len(args) == 1:
