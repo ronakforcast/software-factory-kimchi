@@ -302,6 +302,7 @@ const esc = (s) => String(s).replace(/[&<>"']/g, (c) =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
 
 let jobs = []
+let repositoryProblems = []
 let lastRender = ''
 const roundCache = new Map()
 let openJobId = null
@@ -310,7 +311,11 @@ let openText = null
 
 async function fetchText(url) {
   const res = await fetch(url, { cache: 'no-store' })
-  if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`)
+  if (!res.ok) {
+    const err = new Error(`${url}: HTTP ${res.status}`)
+    err.status = res.status
+    throw err
+  }
   return res.text()
 }
 
@@ -324,10 +329,14 @@ function verdictOf(line) {
   return m ? m[1] : 'invalid'
 }
 
+function jobBase(job) {
+  return `${job.jobsBase}${encodeURIComponent(job.id)}/`
+}
+
 async function roundVerdicts(job, n) {
-  const key = `${job.id}/${n}`
+  const key = `${job.key}/${n}`
   if (roundCache.has(key)) return roundCache.get(key)
-  const dir = `jobs/${job.id}/round-${n}/`
+  const dir = `${jobBase(job)}round-${n}/`
   const v = { gate: verdictOf(await fetchFirst(dir + 'checks.md')), reviews: {} }
   if (v.gate === 'PASS') {
     await Promise.all(Object.keys(job.agents?.reviewers || {}).map(async (r) => {
@@ -386,13 +395,14 @@ function card(job, rounds) {
   ].join('')
   return `
     <article class="card ${live ? 'live' : ''} ${human ? 'human' : ''} ${done ? 'done' : ''} ${job.stage}"
-             data-job="${esc(job.id)}" tabindex="0">
+             data-job="${esc(job.key)}" tabindex="0">
       <div class="card-top">
         ${live ? '<span class="pulse" aria-label="running"></span>' : ''}
         <span class="num">${esc(num)} · ${esc(slug.join('-'))}</span>
         ${flag}
       </div>
       <p class="feature">${esc(job.title)}</p>
+      ${job.repoName ? `<div class="branch">${esc(job.repoName)}</div>` : ''}
       <div class="links">${links(job)}</div>
       ${rounds.length ? `<div class="rounds">${rounds.join('')}</div>` : ''}
       <div class="meta">${meta}</div>
@@ -401,10 +411,14 @@ function card(job, rounds) {
 }
 
 async function render() {
-  const problems = []
+  const problems = [...repositoryProblems]
   const cards = new Map(COLUMNS.map((c) => [c, []]))
   for (const job of jobs) {
-    if (!STAGES.has(job.stage)) { problems.push(`Job ${job.id} has unknown stage "${job.stage}"`); continue }
+    if (!STAGES.has(job.stage)) {
+      const id = job.repoName ? `${job.repoName}/${job.id}` : job.id
+      problems.push(`Job ${id} has unknown stage "${job.stage}"`)
+      continue
+    }
     const rounds = []
     for (let n = 1; n <= job.round; n++) rounds.push(roundRow(job, n, await roundVerdicts(job, n)))
     cards.get(COLUMNS.find((c) => c.stages.includes(job.stage))).push(card(job, rounds))
@@ -431,7 +445,9 @@ async function render() {
 async function poll() {
   const status = $('status')
   try {
-    jobs = await loadJobs()
+    const loaded = await loadJobs()
+    jobs = loaded.jobs
+    repositoryProblems = loaded.problems
     await render()
     if (openJobId) await refreshDrawer()
     status.className = 'status'
@@ -442,16 +458,80 @@ async function poll() {
   }
 }
 
-async function loadJobs() {
-  let listing
-  try { listing = await fetchText('jobs/') } catch { return [] }
+function jobIds(listing) {
   const doc = new DOMParser().parseFromString(listing, 'text/html')
-  const ids = [...doc.querySelectorAll('a')]
+  return [...doc.querySelectorAll('a')]
     .map((a) => decodeURIComponent(a.getAttribute('href')))
     .filter((h) => h.endsWith('/'))
     .map((h) => h.slice(0, -1))
     .sort()
-  return Promise.all(ids.map(async (id) => JSON.parse(await fetchText(`jobs/${id}/job.json`))))
+}
+
+async function loadJobFiles(base, listing) {
+  return Promise.all(jobIds(listing).map(async (id) =>
+    JSON.parse(await fetchText(`${base}${encodeURIComponent(id)}/job.json`))))
+}
+
+function decorateJobs(loaded, base, repo, index) {
+  return loaded.map((job) => ({
+    ...job,
+    key: `${index}:${job.id}`,
+    repoName: repo?.name || null,
+    jobsBase: base,
+  }))
+}
+
+async function discoverJobsDirectory(repo) {
+  const checkoutBase = new URL('factory/jobs/', repo.base).href
+  try {
+    return { base: checkoutBase, listing: await fetchText(checkoutBase) }
+  } catch {
+    return { base: repo.base, listing: await fetchText(repo.base) }
+  }
+}
+
+async function loadRepository(repo, index) {
+  const { base, listing } = await discoverJobsDirectory(repo)
+  return decorateJobs(await loadJobFiles(base, listing), base, repo, index)
+}
+
+async function loadFallbackJobs() {
+  const base = new URL('jobs/', document.baseURI).href
+  let listing
+  try { listing = await fetchText(base) } catch { return { jobs: [], problems: [] } }
+  const loaded = await loadJobFiles(base, listing)
+  return { jobs: decorateJobs(loaded, base, null, 'fallback'), problems: [] }
+}
+
+async function loadRegistry() {
+  const registry = JSON.parse(await fetchText('repos.json'))
+  if (!Array.isArray(registry)) throw new Error('repos.json must be an array')
+  return registry.map((repo, index) => {
+    const keys = repo && !Array.isArray(repo) ? Object.keys(repo) : []
+    if (keys.length !== 2 || !keys.every((key) => key === 'name' || key === 'path') ||
+        typeof repo.name !== 'string' || !repo.name.trim() ||
+        typeof repo.path !== 'string' || !repo.path.trim()) {
+      throw new Error(`repos.json entry ${index + 1} must contain only a non-empty name and path`)
+    }
+    const base = new URL(repo.path, document.baseURI)
+    if (!base.pathname.endsWith('/')) base.pathname += '/'
+    return { name: repo.name, base: base.href }
+  })
+}
+
+async function loadJobs() {
+  let registry
+  try { registry = await loadRegistry() } catch (err) {
+    if (err.status === 404) return loadFallbackJobs()
+    throw err
+  }
+  const results = await Promise.allSettled(registry.map(loadRepository))
+  const loaded = { jobs: [], problems: [] }
+  results.forEach((result, index) => {
+    if (result.status === 'fulfilled') loaded.jobs.push(...result.value)
+    else loaded.problems.push(`${registry[index].name} unavailable: ${result.reason.message}`)
+  })
+  return loaded
 }
 
 async function listFiles(dir) {
@@ -492,13 +572,14 @@ function tone(first) {
 const firstLines = new Map()
 
 async function refreshDrawer() {
-  const job = jobs.find((j) => j.id === openJobId)
+  const job = jobs.find((j) => j.key === openJobId)
   if (!job) return
-  $('d-num').textContent = `${job.id} · ${job.stage}${job.round ? ` · round ${job.round}` : ''} · $${Number(job.cost_usd).toFixed(2)} · ${elapsed(job)}`
+  const repo = job.repoName ? `${job.repoName} · ` : ''
+  $('d-num').textContent = `${repo}${job.id} · ${job.stage}${job.round ? ` · round ${job.round}` : ''} · $${Number(job.cost_usd).toFixed(2)} · ${elapsed(job)}`
   $('d-title').textContent = job.title
   $('d-links').innerHTML = links(job)
 
-  const base = `jobs/${job.id}/`
+  const base = jobBase(job)
   const files = sortFiles(await listFiles(base))
   if (!openPath || !files.includes(openPath)) openPath = files[0] || null
 
@@ -527,7 +608,7 @@ async function refreshDrawer() {
 
   if (text !== openText) {
     openText = text
-    $('d-doc').innerHTML = text === null ? '<p class="note">Intake hasn't written anything yet.</p>' : markdown(text)
+    $('d-doc').innerHTML = text === null ? '<p class="note">Intake hasn\'t written anything yet.</p>' : markdown(text)
   }
 }
 
