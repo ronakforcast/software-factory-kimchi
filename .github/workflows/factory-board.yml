@@ -102,6 +102,41 @@ jobs:
           fi
           echo "COST_FIELD_ID=$COST_FIELD_ID" >> $GITHUB_ENV
 
+          # Get the Progress field, creating it as text when it doesn't exist
+          gh api graphql -F owner="$PROJECT_OWNER" -F number="$PROJECT_NUMBER" -f query='
+            query($owner: String!, $number: Int!) {
+              user(login: $owner) {
+                projectV2(number: $number) {
+                  field(name: "Progress") {
+                    ... on ProjectV2Field {
+                      id
+                      dataType
+                    }
+                  }
+                }
+              }
+            }' --jq '.data.user.projectV2.field' > /tmp/progress-field.json
+
+          PROGRESS_FIELD_ID=$(jq -r '.id // empty' /tmp/progress-field.json)
+          if [ -z "$PROGRESS_FIELD_ID" ]; then
+            gh api graphql -F projectId="$PROJECT_ID" -f query='
+              mutation($projectId: ID!) {
+                createProjectV2Field(input: {projectId: $projectId, name: "Progress", dataType: TEXT}) {
+                  projectV2Field {
+                    ... on ProjectV2Field {
+                      id
+                      dataType
+                    }
+                  }
+                }
+              }' --jq '.data.createProjectV2Field.projectV2Field' > /tmp/progress-field.json
+            PROGRESS_FIELD_ID=$(jq -r '.id // empty' /tmp/progress-field.json)
+          elif [ "$(jq -r '.dataType' /tmp/progress-field.json)" != "TEXT" ]; then
+            echo "Project field Progress exists but is not a text field"
+            exit 1
+          fi
+          echo "PROGRESS_FIELD_ID=$PROGRESS_FIELD_ID" >> $GITHUB_ENV
+
       - name: Sync cost from trusted issue comment
         if: >
           github.event_name == 'issue_comment' &&
@@ -162,6 +197,75 @@ jobs:
                 itemId: $itemId
                 fieldId: $fieldId
                 value: {text: $cost}
+              }) {
+                projectV2Item { id }
+              }
+            }'
+
+      - name: Sync progress from trusted issue comment
+        if: >
+          github.event_name == 'issue_comment' &&
+          (github.event.action == 'created' || github.event.action == 'edited') &&
+          !github.event.issue.pull_request &&
+          startsWith(github.event.comment.body, '<!-- factory:progress -->')
+        env:
+          GH_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          FIRST_LINE="${COMMENT_BODY%%$'\n'*}"
+          PAYLOAD="${COMMENT_BODY#*$'\n'}"
+          if [ "$FIRST_LINE" != "<!-- factory:progress -->" ]; then
+            exit 0
+          fi
+          if ! PAYLOAD=$(printf '%s\n' "$PAYLOAD" | jq -e -c \
+            'type == "object" and (.updated | type) == "string"'); then
+            echo "Progress comment does not contain a valid JSON payload; skipping progress sync"
+            exit 0
+          fi
+
+          if ! PERMISSION=$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${COMMENT_AUTHOR}/permission" --jq '.permission'); then
+            echo "Could not verify comment author's repository permission; skipping progress sync"
+            exit 0
+          fi
+          if [ "$PERMISSION" != "admin" ] && [ "$PERMISSION" != "write" ]; then
+            echo "Comment author lacks write permission; skipping progress sync"
+            exit 0
+          fi
+
+          gh api graphql -F owner="$PROJECT_OWNER" -F number="$PROJECT_NUMBER" -f query='
+            query($owner: String!, $number: Int!) {
+              user(login: $owner) {
+                projectV2(number: $number) {
+                  items(first: 100) {
+                    nodes {
+                      id
+                      content {
+                        ... on Issue {
+                          number
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }' > /tmp/progress-items.json
+          ITEM_ID=$(jq -r --argjson issue_number "$ISSUE_NUMBER" \
+            'first(.data.user.projectV2.items.nodes[] | select(.content.number == $issue_number) | .id) // empty' \
+            /tmp/progress-items.json)
+          if [ -z "$ITEM_ID" ]; then
+            exit 0
+          fi
+
+          gh api graphql -F projectId="$PROJECT_ID" -F itemId="$ITEM_ID" \
+            -F fieldId="$PROGRESS_FIELD_ID" -F progress="$PAYLOAD" -f query='
+            mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $progress: String!) {
+              updateProjectV2ItemFieldValue(input: {
+                projectId: $projectId
+                itemId: $itemId
+                fieldId: $fieldId
+                value: {text: $progress}
               }) {
                 projectV2Item { id }
               }

@@ -394,7 +394,7 @@ printf '\\n__FACTORY_EXIT_{nonce}__%s\\n' \"$status\"
 """
 
 
-def _execute(uri, token, checks_bytes, patch, origin, base, tree):
+def _execute(uri, token, checks_bytes, patch, origin, base, tree, on_output=None):
     import websocket
 
     nonce = secrets.token_hex(16)
@@ -407,6 +407,7 @@ def _execute(uri, token, checks_bytes, patch, origin, base, tree):
         timeout=HTTP_TIMEOUT,
     )
     output = ""
+    pending = ""
     marker = re.compile(r"__FACTORY_EXIT_" + re.escape(nonce) + r"__(\d+)")
     sensitive = [token, patch.decode("utf-8", "ignore"), base64.b64encode(patch).decode()]
     try:
@@ -439,6 +440,13 @@ def _execute(uri, token, checks_bytes, patch, origin, base, tree):
             if isinstance(incoming, bytes):
                 incoming = incoming.decode("utf-8", "replace")
             output += incoming
+            pending += incoming
+            while "\n" in pending:
+                line, pending = pending.split("\n", 1)
+                if on_output is not None and not marker.search(line):
+                    line = _redact(line, sensitive)
+                    line = TERMINAL_CONTROL.sub("", line).replace("\r", "")
+                    on_output(line + "\n")
             if marker.search(output):
                 break
         else:
@@ -461,7 +469,7 @@ def _execute(uri, token, checks_bytes, patch, origin, base, tree):
             pass
 
 
-def run_checks(worktree, checks, base_branch="main", job_id="unknown", environ=None):
+def run_checks(worktree, checks, base_branch="main", job_id="unknown", environ=None, on_output=None):
     start = time.monotonic()
     environ = os.environ if environ is None else environ
     global last_run
@@ -487,7 +495,9 @@ def run_checks(worktree, checks, base_branch="main", job_id="unknown", environ=N
         token = client.exchange_token(workspace_id)
         sensitive.append(token)
         uri = _await_ready(client, workspace_id, token, time.monotonic() + READY_TIMEOUT)
-        code, log = _execute(uri, token, Path(checks).read_bytes(), patch, origin, base, tree)
+        code, log = _execute(
+            uri, token, Path(checks).read_bytes(), patch, origin, base, tree, on_output=on_output
+        )
     except WorkspaceError as exc:
         log = _redact(str(exc), sensitive)
         code = 1

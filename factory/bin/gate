@@ -54,10 +54,28 @@ def protected_changes(worktree):
     return hits
 
 
-def run_checks(worktree, job_id="unknown"):
+def run_checks(worktree, log_path, job_id="unknown"):
+    """Stream remote output to a fresh log while retaining the full result."""
     start = time.monotonic()
-    code, log, _ = workspace.run_checks(worktree, CHECKS, CONFIG["base_branch"], job_id)
-    return code, log, int(time.monotonic() - start)
+    streamed = []
+    with log_path.open("w") as log:
+        def write(output):
+            streamed.append(output)
+            log.write(output)
+            log.flush()
+
+        code, output, _ = workspace.run_checks(
+            worktree, CHECKS, CONFIG["base_branch"], job_id, on_output=write
+        )
+        previous = "".join(streamed)
+        if output.startswith(previous):
+            write(output[len(previous):])
+        elif output != previous:
+            log.seek(0)
+            log.truncate()
+            streamed.clear()
+            write(output)
+    return code, output, int(time.monotonic() - start)
 
 
 def gate(job_id, merge):
@@ -68,10 +86,9 @@ def gate(job_id, merge):
     round_dir = FACTORY / "jobs" / job_id / f"round-{job['round']}"
     commit = git(worktree, "rev-parse", "HEAD").strip()
     protected = protected_changes(worktree)
-    code, log, seconds = run_checks(worktree, job_id)
-    verdict = "PASS" if code == 0 and not protected else "FAIL"
     name = "merge-checks" if merge else "checks"
-    (round_dir / f"{name}.log").write_text(log)
+    code, log, seconds = run_checks(worktree, round_dir / f"{name}.log", job_id)
+    verdict = "PASS" if code == 0 and not protected else "FAIL"
     tail = "\n".join(log.rstrip().splitlines()[-TAIL:])
     summary = [
         f"checks.sh {'passed' if code == 0 else f'failed with exit {code}'} in {seconds}s",

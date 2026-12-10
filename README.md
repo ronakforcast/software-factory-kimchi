@@ -176,7 +176,11 @@ python3 -m unittest discover -s factory/tests -v
 | Rejected | Rejected by the factory or a human |
 | Done | Merged |
 
-Factory issues also have a **Cost** text field, displayed in USD (for example, `$1.23`). The local factory publishes its API-equivalent job cost as the job advances, and the board workflow refreshes the field from the resulting issue comment.
+Factory issues also have **Cost** and **Progress** text fields. Cost displays the rounded API-equivalent factory-agent cost in USD (for example, `$1.23`) and continues accumulating while agents work.
+
+Every agent writes its Kimchi JSONL transcript to the job-controlled `factory/jobs/<job-id>/sessions/` directory. On every newly started or resumed active job, the orchestrator starts `factory/bin/job watch <job-id>` in the background. It syncs immediately and every 30 seconds, then exits when the job waits or finishes. A separate watch lock makes duplicate starts harmless and does not block job transitions.
+
+The watcher maintains one trusted `<!-- factory:progress -->` issue comment with a UTC heartbeat, and GitHub's `issue_comment` created/edited workflow mirrors it to **Progress** after checking the author's repository permission. The field shows best-effort activity inferred from `read`/`edit`/`write`/`bash` transcript tool calls and the latest gate output or result. File activity is not proof that a write is still in flight, and test output refers only to the factory gate's `checks.sh`, not builder-initiated test runs. The gate writes and flushes its log incrementally. Existing `<!-- factory:cost -->` comments retain the same trusted publishing and **Cost** field flow.
 
 ## Setup for New Projects
 

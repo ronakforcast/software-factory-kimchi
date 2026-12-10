@@ -80,6 +80,25 @@ Each job works in its own git worktree, a full checkout of the repo at
 `.worktrees/<job-id>` (gitignored). A tool run from the repo root that doesn't
 read `.gitignore` sees those copies too; exclude `.worktrees/` in its config.
 
+### Live progress and cost
+
+Every intake, spec-writer, builder, reviewer and approver launch—including resumed
+builders and respawns—uses `--session-dir <repo>/factory/jobs/<job-id>/sessions`
+with an absolute path. The factory creates this directory with the job and reads
+its JSONL transcripts directly; older jobs without it are still supported.
+
+Start `factory/bin/job watch <job-id>` in the background whenever an active job
+starts or resumes. It syncs immediately and then every 30 seconds, publishing one
+updatable `<!-- factory:progress -->` issue comment and the existing cost comment.
+GitHub's trusted-comment workflow mirrors these to the **Progress** and **Cost**
+Project fields. The watch lock prevents duplicates without holding the transition
+lock, and the watcher exits when the job waits or finishes.
+
+**Progress** is best-effort activity inferred from `read`/`edit`/`write`/`bash`
+tool calls, the latest gate output or result, and a UTC heartbeat. File activity
+is transcript inference, not proof of an in-flight write. Test output refers only
+to the factory gate's `checks.sh`, never a builder's ad hoc test commands.
+
 ### Commands
 
 ```
