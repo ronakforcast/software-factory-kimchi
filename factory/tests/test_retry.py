@@ -35,6 +35,7 @@ class RetryTests(unittest.TestCase):
         self.label = mock.patch.object(job_script, "label").start()
         mock.patch.object(job_script, "gh_json", return_value={"isDraft": False}).start()
         mock.patch.object(job_script, "gh").start()
+        self.publish_cost = job_script.publish_cost
         mock.patch.object(job_script, "publish_cost").start()
         mock.patch.object(job_script, "cost_usd", return_value=0.0).start()
 
@@ -172,6 +173,17 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(len(saved["retries"]), 1)
         self.assertEqual(saved["round"], 1)
         self.assertIn("1/3", self.retry(saved, error="build tool failed"))
+
+    def test_cost_publication_remains_best_effort_after_execution_errors(self):
+        job = self.make_job()
+        job.update(cost_usd=1.23, cost_comment_id=99)
+        stderr = io.StringIO()
+        with mock.patch.object(job_script, "gh_json",
+                               side_effect=job_script.ExecutionError("GitHub unavailable")), \
+                contextlib.redirect_stderr(stderr):
+            self.publish_cost(job)
+        self.assertIn("warning: couldn't publish cost", stderr.getvalue())
+        self.assertIn("GitHub unavailable", stderr.getvalue())
 
     def test_stale_stage_is_a_deterministic_refusal(self):
         job = self.make_job(stage="build")
