@@ -278,8 +278,8 @@ def prompt_text(line):
     return " ".join(b.get("text", "") for b in content if isinstance(b, dict))
 
 
-def cost_usd(job):
-    """API-equivalent cost of every subagent whose prompt names this job's folder.
+def transcript_usage(job):
+    """API-equivalent cost and token usage for subagents belonging to this job.
 
     Kimchi writes each subagent's messages, with model and token usage, to
     <config>/projects/<project>/<session>/subagents/agent-<id>.jsonl. Every
@@ -288,10 +288,11 @@ def cost_usd(job):
     """
     needle = f"Job folder: {job_dir(job['id'])}/"
     prices = CONFIG["prices_usd_per_mtok"]
-    total = 0.0
+    cost = 0.0
+    tokens_total = 0
     transcripts = transcripts_dir()
     if not transcripts.exists():
-        return 0.0
+        return 0.0, 0
     for path in transcripts.glob("*/subagents/agent-*.jsonl"):
         with path.open() as f:
             first = f.readline()
@@ -306,6 +307,7 @@ def cost_usd(job):
         for model, u in usage_by_message.values():
             tokens = (u.get("input_tokens", 0) + u.get("output_tokens", 0)
                       + u.get("cache_creation_input_tokens", 0) + u.get("cache_read_input_tokens", 0))
+            tokens_total += tokens
             if tokens == 0:
                 continue
             if model not in prices:
@@ -319,12 +321,12 @@ def cost_usd(job):
             split = u.get("cache_creation") or {}
             write_1h = split.get("ephemeral_1h_input_tokens", 0)
             write_5m = u.get("cache_creation_input_tokens", 0) - write_1h
-            total += (u.get("input_tokens", 0) * p["input"]
-                      + u.get("output_tokens", 0) * p["output"]
-                      + write_5m * p["cache_write_5m"]
-                      + write_1h * p["cache_write_1h"]
-                      + u.get("cache_read_input_tokens", 0) * p["cache_read"]) / 1e6
-    return round(total, 2)
+            cost += (u.get("input_tokens", 0) * p["input"]
+                     + u.get("output_tokens", 0) * p["output"]
+                     + write_5m * p["cache_write_5m"]
+                     + write_1h * p["cache_write_1h"]
+                     + u.get("cache_read_input_tokens", 0) * p["cache_read"]) / 1e6
+    return round(cost, 2), int(tokens_total)
 
 
 # ---- Sync: fields derived from files ---------------------------------------
@@ -352,7 +354,7 @@ def sync(job):
                 line = first_line(rd / f"review-{r}.md")
                 m = re.fullmatch(r"VERDICT:\s*(PASS|CHANGES)", line or "")
                 job["reviews"][r] = m.group(1) if m else ("pending" if line is None else "invalid")
-    job["cost_usd"] = cost_usd(job)
+    job["cost_usd"], job["tokens_total"] = transcript_usage(job)
     return job
 
 
@@ -567,7 +569,7 @@ def cmd_create(number):
         "worktree": str(REPO / ".worktrees" / job_id),
         "stage": "intake", "round": 0, "round_limit": CONFIG["max_rounds"],
         "intake": None, "agents": None, "gate": None, "reviews": {},
-        "cost_usd": 0.0, "started": now(), "ended": None,
+        "cost_usd": 0.0, "tokens_total": 0, "started": now(), "ended": None,
     }
     write_issue_md(job)
     save(job)

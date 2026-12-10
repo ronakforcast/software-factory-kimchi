@@ -49,6 +49,21 @@
     border-radius: 8px; color: var(--human); font-family: var(--mono); font-size: 12px;
   }
 
+  /* Running now */
+  .running-section { padding: 20px 32px 0; }
+  .running-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
+  .running-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
+  .slots { display: flex; align-items: center; gap: 10px; font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .slots[hidden] { display: none; }
+  .slots progress { width: 120px; height: 8px; accent-color: var(--active); }
+  .running-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 10px; }
+  .running-grid .card { min-width: 0; margin-bottom: 0; }
+  .running-card .meta { flex-wrap: wrap; }
+  .running-details { display: grid; gap: 4px; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); font-family: var(--mono); font-size: 10.5px; }
+  .running-detail { display: flex; align-items: baseline; gap: 10px; }
+  .running-detail > span:first-child { color: var(--faint); }
+  .agents { display: flex; flex-wrap: wrap; gap: 2px 10px; }
+
   /* Board */
   .board {
     display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 12px;
@@ -237,6 +252,9 @@
   @media (max-width: 640px) {
     header { padding: 20px 16px 4px; }
     .banner { margin: 12px 16px 0; }
+    .running-section { padding: 16px 16px 0; }
+    .running-head { align-items: flex-start; flex-wrap: wrap; gap: 8px; }
+    .slots { flex-wrap: wrap; }
     .board { grid-template-columns: 1fr; padding: 16px 16px 32px; }
     footer { padding: 0 16px 24px; }
     .d-head { padding: 16px; }
@@ -258,6 +276,17 @@
   <div class="status" id="status">connecting…</div>
 </header>
 <div id="banner"></div>
+<section class="running-section" aria-labelledby="running-title">
+  <div class="running-head">
+    <h2 id="running-title">Running now</h2>
+    <div class="slots" id="slots" hidden>
+      <span>Concurrency</span>
+      <progress id="slot-meter" aria-label="Concurrency slots used"></progress>
+      <span id="slot-text"></span>
+    </div>
+  </div>
+  <div class="running-grid" id="running"></div>
+</section>
 <main class="board" id="board"></main>
 <footer>
   <span>/factory run</span>
@@ -296,6 +325,8 @@ const COLUMNS = [
 const STAGES = new Set(COLUMNS.flatMap((c) => c.stages))
 const LIVE = new Set(['intake', 'spec', 'build', 'gate', 'review', 'approve', 'merging'])
 const SHORT = { code: 'code', ux: 'ux', ui: 'ui', security: 'sec' }
+const STAGE_AGENTS = { intake: 'intake', spec: 'spec-writer', build: 'builder', gate: 'gate', approve: 'approver', merging: 'merge' }
+const NO_SLOT = new Set(['merged', 'rejected', 'needs-info', 'needs-human'])
 
 const $ = (id) => document.getElementById(id)
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) =>
@@ -303,6 +334,7 @@ const esc = (s) => String(s).replace(/[&<>"']/g, (c) =>
 
 let jobs = []
 let repositoryProblems = []
+let concurrency = null
 let lastRender = ''
 const roundCache = new Map()
 let openJobId = null
@@ -364,6 +396,24 @@ function roundRow(job, n, v) {
   return `<div class="round"><span class="r">R${n}</span>${cells.join('')}</div>`
 }
 
+function activeAgents(job) {
+  if (job.stage !== 'review') return esc(STAGE_AGENTS[job.stage] || job.stage)
+  const reviewers = Object.keys(job.agents?.reviewers || {})
+  if (!reviewers.length) return '—'
+  return reviewers.map((name) => {
+    const state = job.reviews?.[name] || 'pending'
+    return `<span>${esc(name)}: ${esc(state)}</span>`
+  }).join('')
+}
+
+function formatTokens(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return '— tok'
+  for (const [unit, size] of [['B', 1e9], ['M', 1e6], ['k', 1e3]]) {
+    if (value >= size) return `${(value / size).toFixed(1).replace(/\.0$/, '')}${unit} tok`
+  }
+  return `${value} tok`
+}
+
 function elapsed(job) {
   const end = job.ended ? new Date(job.ended) : new Date()
   const min = Math.max(0, Math.floor((end - new Date(job.started)) / 60000))
@@ -379,7 +429,7 @@ function links(job) {
   return out.join('')
 }
 
-function card(job, rounds) {
+function card(job, rounds, runningNow = false) {
   const live = LIVE.has(job.stage)
   const human = job.stage === 'needs-human'
   const done = job.stage === 'merged' || job.stage === 'rejected'
@@ -389,12 +439,12 @@ function card(job, rounds) {
     : job.stage === 'rejected' ? '<span class="flag wait">rejected</span>' : ''
   const risk = job.intake?.risk
   const meta = [
-    risk ? `<span class="risk-${esc(risk)}">${esc(risk)}</span>` : '',
-    `<span>$${Number(job.cost_usd).toFixed(2)}</span>`,
-    `<span>${elapsed(job)}</span>`,
+    !runningNow && risk ? `<span class="risk-${esc(risk)}">${esc(risk)}</span>` : '',
+    `<span>$${Number(job.cost_usd).toFixed(2)}${runningNow ? ' API-equivalent' : ''}</span>`,
+    `<span>${elapsed(job)}${runningNow ? ' elapsed' : ''}</span>`,
   ].join('')
   return `
-    <article class="card ${live ? 'live' : ''} ${human ? 'human' : ''} ${done ? 'done' : ''} ${job.stage}"
+    <article class="card ${live ? 'live' : ''} ${human ? 'human' : ''} ${done ? 'done' : ''} ${job.stage} ${runningNow ? 'running-card' : ''}"
              data-job="${esc(job.key)}" tabindex="0">
       <div class="card-top">
         ${live ? '<span class="pulse" aria-label="running"></span>' : ''}
@@ -404,10 +454,24 @@ function card(job, rounds) {
       <p class="feature">${esc(job.title)}</p>
       ${job.repoName ? `<div class="branch">${esc(job.repoName)}</div>` : ''}
       <div class="links">${links(job)}</div>
+      ${runningNow ? `<div class="running-details">
+        <div class="running-detail"><span>Stage</span><strong>${esc(job.stage)}</strong></div>
+        <div class="running-detail"><span>Agent</span><span class="agents">${activeAgents(job)}</span></div>
+        <div class="running-detail"><span>Tokens</span><span>${esc(formatTokens(job.tokens_total))}</span></div>
+      </div>` : ''}
       ${rounds.length ? `<div class="rounds">${rounds.join('')}</div>` : ''}
       <div class="meta">${meta}</div>
       ${human ? `<div class="hint">${job.pr ? `merge PR #${job.pr} to approve<br>` : ''}or give feedback: /factory &lt;anything&gt;</div>` : ''}
     </article>`
+}
+
+function renderSlots() {
+  if (concurrency === null) { $('slots').hidden = true; return }
+  const used = jobs.filter((job) => !NO_SLOT.has(job.stage)).length
+  $('slot-meter').max = concurrency
+  $('slot-meter').value = used
+  $('slot-text').textContent = `${used} / ${concurrency} slots`
+  $('slots').hidden = false
 }
 
 async function render() {
@@ -432,22 +496,47 @@ async function render() {
       ${cards.get(c).reverse().join('') || '<div class="empty">—</div>'}
     </section>`).join('')
   const banner = problems.map((p) => `<div class="banner">${esc(p)}</div>`).join('')
-  if (html + banner !== lastRender) {
-    lastRender = html + banner
+  const runningHtml = jobs.filter((job) => LIVE.has(job.stage)).map((job) => card(job, [], true)).join('')
+    || '<div class="empty">No jobs running.</div>'
+  if (html + banner + runningHtml !== lastRender) {
+    lastRender = html + banner + runningHtml
     $('board').innerHTML = html
     $('banner').innerHTML = banner
+    $('running').innerHTML = runningHtml
   }
+  renderSlots()
   const running = jobs.filter((j) => LIVE.has(j.stage)).length
   const cost = jobs.reduce((sum, j) => sum + Number(j.cost_usd), 0)
   $('totals').textContent = `${running} running · $${cost.toFixed(2)} API-equivalent`
 }
 
+async function readConcurrency(url) {
+  const config = JSON.parse(await fetchText(url))
+  if (!Number.isFinite(config.concurrency) || config.concurrency <= 0) throw new Error('Invalid concurrency')
+  return config.concurrency
+}
+
+async function loadConcurrency() {
+  try {
+    let registry
+    try { registry = await loadRegistry() } catch (err) {
+      if (err.status !== 404) throw err
+      return await readConcurrency('config.json')
+    }
+    if (!registry.length) return null
+    const capacities = await Promise.all(registry.map((repo) =>
+      readConcurrency(new URL('factory/config.json', repo.base).href)))
+    return capacities.reduce((sum, capacity) => sum + capacity, 0)
+  } catch { return null }
+}
+
 async function poll() {
   const status = $('status')
   try {
-    const loaded = await loadJobs()
+    const [loaded, capacity] = await Promise.all([loadJobs(), loadConcurrency()])
     jobs = loaded.jobs
     repositoryProblems = loaded.problems
+    concurrency = capacity
     await render()
     if (openJobId) await refreshDrawer()
     status.className = 'status'
@@ -462,7 +551,7 @@ function jobIds(listing) {
   const doc = new DOMParser().parseFromString(listing, 'text/html')
   return [...doc.querySelectorAll('a')]
     .map((a) => decodeURIComponent(a.getAttribute('href')))
-    .filter((h) => h.endsWith('/'))
+    .filter((h) => h.endsWith('/') && h !== '../')
     .map((h) => h.slice(0, -1))
     .sort()
 }
@@ -608,7 +697,7 @@ async function refreshDrawer() {
 
   if (text !== openText) {
     openText = text
-    $('d-doc').innerHTML = text === null ? '<p class="note">Intake hasn\'t written anything yet.</p>' : markdown(text)
+    $('d-doc').innerHTML = text === null ? '<p class="note">Intake has not written anything yet.</p>' : markdown(text)
   }
 }
 
