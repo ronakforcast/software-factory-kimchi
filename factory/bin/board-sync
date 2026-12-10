@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Sync job stage to GitHub Projects board status."""
+
+import json
+import subprocess
+import sys
+
+PROJECT_ID = "PVT_kwHOCOoffs4BvXEY"
+FIELD_ID = "PVTSSF_lAHOCOoffs4BvXEYzhtXlCc"
+PROJECT_OWNER = "ronakforcast"
+PROJECT_NUMBER = 1
+
+# Map job stages to board status option IDs
+STAGE_TO_STATUS = {
+    "intake": "30cbb8ad",      # Intake
+    "needs-info": "30cbb8ad",  # Intake (waiting)
+    "spec": "620c52d2",        # Spec
+    "build": "c5fadeb9",       # Build
+    "gate": "c5fadeb9",        # Build
+    "review": "cc854b80",      # Review
+    "approve": "cc854b80",     # Review
+    "merging": "cc854b80",     # Review
+    "needs-human": "b3f20ea3", # Needs Human
+    "merged": "4c14f726",      # Done
+    "rejected": "4c14f726",    # Done
+}
+
+def run_gh(args):
+    result = subprocess.run(["gh"] + args, capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"gh error: {result.stderr}", file=sys.stderr)
+        return None
+    return result.stdout.strip()
+
+def get_project_items():
+    """Get all items in the project with their issue numbers."""
+    query = '''
+    query {
+      user(login: "%s") {
+        projectV2(number: %d) {
+          items(first: 100) {
+            nodes {
+              id
+              content {
+                ... on Issue { number }
+              }
+            }
+          }
+        }
+      }
+    }
+    ''' % (PROJECT_OWNER, PROJECT_NUMBER)
+    
+    result = run_gh(["api", "graphql", "-f", f"query={query}"])
+    if not result:
+        return {}
+    
+    data = json.loads(result)
+    items = {}
+    for node in data["data"]["user"]["projectV2"]["items"]["nodes"]:
+        if node.get("content") and node["content"].get("number"):
+            items[node["content"]["number"]] = node["id"]
+    return items
+
+def update_status(item_id, status_option_id):
+    """Update a project item's status."""
+    mutation = '''
+    mutation {
+      updateProjectV2ItemFieldValue(input: {
+        projectId: "%s"
+        itemId: "%s"
+        fieldId: "%s"
+        value: {singleSelectOptionId: "%s"}
+      }) {
+        projectV2Item { id }
+      }
+    }
+    ''' % (PROJECT_ID, item_id, FIELD_ID, status_option_id)
+    
+    return run_gh(["api", "graphql", "-f", f"query={mutation}"])
+
+def sync_job(job_id):
+    """Sync a single job's stage to the board."""
+    import os
+    repo = subprocess.run(["git", "rev-parse", "--show-toplevel"], 
+                         capture_output=True, text=True).stdout.strip()
+    job_path = os.path.join(repo, "factory", "jobs", job_id, "job.json")
+    
+    if not os.path.exists(job_path):
+        print(f"Job not found: {job_id}", file=sys.stderr)
+        return False
+    
+    with open(job_path) as f:
+        job = json.load(f)
+    
+    issue = job["issue"]
+    stage = job["stage"]
+    
+    status_id = STAGE_TO_STATUS.get(stage)
+    if not status_id:
+        print(f"Unknown stage: {stage}", file=sys.stderr)
+        return False
+    
+    items = get_project_items()
+    item_id = items.get(issue)
+    
+    if not item_id:
+        print(f"Issue #{issue} not in project board", file=sys.stderr)
+        return False
+    
+    update_status(item_id, status_id)
+    print(f"#{issue} → {stage}")
+    return True
+
+def sync_all():
+    """Sync all jobs to the board."""
+    import os
+    repo = subprocess.run(["git", "rev-parse", "--show-toplevel"], 
+                         capture_output=True, text=True).stdout.strip()
+    jobs_dir = os.path.join(repo, "factory", "jobs")
+    
+    if not os.path.exists(jobs_dir):
+        print("No jobs directory")
+        return
+    
+    items = get_project_items()
+    
+    for job_id in os.listdir(jobs_dir):
+        job_path = os.path.join(jobs_dir, job_id, "job.json")
+        if not os.path.exists(job_path):
+            continue
+        
+        with open(job_path) as f:
+            job = json.load(f)
+        
+        issue = job["issue"]
+        stage = job["stage"]
+        status_id = STAGE_TO_STATUS.get(stage)
+        
+        if not status_id:
+            continue
+        
+        item_id = items.get(issue)
+        if not item_id:
+            continue
+        
+        update_status(item_id, status_id)
+        print(f"#{issue} → {stage}")
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        sync_job(sys.argv[1])
+    else:
+        sync_all()

@@ -238,51 +238,63 @@ jobs:
             echo "✓ Moved issue #${{ github.event.issue.number }} to Needs Human"
           fi
 
-      - name: Move to Done (on close)
+      - name: Move to Done (on close or PR merge)
         if: >
           (github.event_name == 'issues' && github.event.action == 'closed') ||
           (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged)
         env:
           GH_TOKEN: ${{ secrets.PROJECT_TOKEN }}
         run: |
-          if [ "${{ github.event_name }}" == "issues" ]; then
-            CONTENT_ID="${{ github.event.issue.node_id }}"
-            NUM="${{ github.event.issue.number }}"
-          else
-            CONTENT_ID="${{ github.event.pull_request.node_id }}"
-            NUM="${{ github.event.pull_request.number }}"
-          fi
-          
-          ITEM_ID=$(gh api graphql -f query='
-            query {
-              user(login: "'"$PROJECT_OWNER"'") {
-                projectV2(number: '"$PROJECT_NUMBER"') {
-                  items(first: 100) {
-                    nodes {
-                      id
-                      content {
-                        ... on Issue { number }
-                        ... on PullRequest { number }
+          move_to_done() {
+            local num=$1
+            ITEM_ID=$(gh api graphql -f query='
+              query {
+                user(login: "'"$PROJECT_OWNER"'") {
+                  projectV2(number: '"$PROJECT_NUMBER"') {
+                    items(first: 100) {
+                      nodes {
+                        id
+                        content {
+                          ... on Issue { number }
+                          ... on PullRequest { number }
+                        }
                       }
                     }
                   }
                 }
-              }
-            }' --jq ".data.user.projectV2.items.nodes[] | select(.content.number == $NUM) | .id")
+              }' --jq ".data.user.projectV2.items.nodes[] | select(.content.number == $num) | .id")
+            
+            if [ -n "$ITEM_ID" ]; then
+              gh api graphql -f query='
+                mutation {
+                  updateProjectV2ItemFieldValue(input: {
+                    projectId: "'"$PROJECT_ID"'"
+                    itemId: "'"$ITEM_ID"'"
+                    fieldId: "'"$FIELD_ID"'"
+                    value: {singleSelectOptionId: "'"$STATUS_DONE"'"}
+                  }) {
+                    projectV2Item { id }
+                  }
+                }'
+              echo "✓ Moved #$num to Done"
+            fi
+          }
           
-          if [ -n "$ITEM_ID" ]; then
-            gh api graphql -f query='
-              mutation {
-                updateProjectV2ItemFieldValue(input: {
-                  projectId: "'"$PROJECT_ID"'"
-                  itemId: "'"$ITEM_ID"'"
-                  fieldId: "'"$FIELD_ID"'"
-                  value: {singleSelectOptionId: "'"$STATUS_DONE"'"}
-                }) {
-                  projectV2Item { id }
-                }
-              }'
-            echo "✓ Moved #$NUM to Done"
+          if [ "${{ github.event_name }}" == "issues" ]; then
+            move_to_done ${{ github.event.issue.number }}
+          else
+            # PR merged - move PR and any linked issues to Done
+            move_to_done ${{ github.event.pull_request.number }}
+            
+            # Find linked issues from PR body (Closes #N, Fixes #N, etc.)
+            BODY="${{ github.event.pull_request.body }}"
+            LINKED=$(echo "$BODY" | grep -oE '(closes|fixes|resolves)\s*#[0-9]+' | grep -oE '[0-9]+' || true)
+            for issue in $LINKED; do
+              echo "Found linked issue #$issue"
+              move_to_done $issue
+              # Also close the issue if not already closed
+              gh issue close $issue --repo ${{ github.repository }} || true
+            done
           fi
 
       - name: Add PR to project

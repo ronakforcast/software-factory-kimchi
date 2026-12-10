@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Run factory jobs in parallel with proper isolation
+# Usage: run-parallel [max_concurrent]
+
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+MAX_CONCURRENT=${1:-$(jq -r '.concurrency // 3' factory/config.json)}
+LOCKDIR="factory/.locks"
+mkdir -p "$LOCKDIR"
+
+log() { echo "[$(date +%H:%M:%S)] $*"; }
+
+# Get open issues with factory label, excluding already-in-progress
+get_queue() {
+  gh issue list --label factory --state open --json number,title --jq '.[].number' | head -20
+}
+
+# Check if job exists and what stage it's in
+job_stage() {
+  local issue=$1
+  local job_dir
+  job_dir=$(find factory/jobs -maxdepth 1 -name "*-*" -type d 2>/dev/null | while read -r d; do
+    if [[ -f "$d/job.json" ]] && [[ $(jq -r '.issue' "$d/job.json") == "$issue" ]]; then
+      echo "$d"
+      break
+    fi
+  done)
+  
+  if [[ -n "$job_dir" && -f "$job_dir/job.json" ]]; then
+    jq -r '.stage' "$job_dir/job.json"
+  else
+    echo "new"
+  fi
+}
+
+# Get job ID for an issue
+job_id_for_issue() {
+  local issue=$1
+  find factory/jobs -maxdepth 1 -name "*-*" -type d 2>/dev/null | while read -r d; do
+    if [[ -f "$d/job.json" ]] && [[ $(jq -r '.issue' "$d/job.json") == "$issue" ]]; then
+      basename "$d"
+      break
+    fi
+  done
+}
+
+# Count currently running jobs (locked)
+count_running() {
+  find "$LOCKDIR" -name "*.pid" -type f 2>/dev/null | wc -l | tr -d ' '
+}
+
+# Acquire lock for a job
+acquire_lock() {
+  local job_id=$1
+  local lockfile="$LOCKDIR/${job_id}.pid"
+  if [[ -f "$lockfile" ]]; then
+    local pid
+    pid=$(cat "$lockfile")
+    if kill -0 "$pid" 2>/dev/null; then
+      return 1  # Already running
+    fi
+    rm -f "$lockfile"  # Stale lock
+  fi
+  echo $$ > "$lockfile"
+  return 0
+}
+
+release_lock() {
+  local job_id=$1
+  rm -f "$LOCKDIR/${job_id}.pid"
+}
+
+# Check for file conflicts between jobs
+check_conflicts() {
+  local job_id=$1
+  local worktree
+  worktree=$(jq -r '.worktree' "factory/jobs/$job_id/job.json")
+  
+  # Get files this job would touch (from spec.md if exists)
+  if [[ ! -f "factory/jobs/$job_id/spec.md" ]]; then
+    return 0  # No spec yet, no conflict possible
+  fi
+  
+  # For now, allow parallel - worktrees are isolated
+  return 0
+}
+
+# Process a single issue through its next stage
+process_issue() {
+  local issue=$1
+  local stage
+  stage=$(job_stage "$issue")
+  
+  case "$stage" in
+    new)
+      log "#$issue: Starting intake..."
+      factory/bin/job create "$issue"
+      ;;
+    intake)
+      local job_id
+      job_id=$(job_id_for_issue "$issue")
+      log "#$issue ($job_id): Running intake agent..."
+      # Intake would be spawned here
+      ;;
+    spec|build|gate|review|approve)
+      local job_id
+      job_id=$(job_id_for_issue "$issue")
+      log "#$issue ($job_id): Stage=$stage - needs orchestrator"
+      ;;
+    needs-human|merged|rejected)
+      log "#$issue: Terminal state ($stage), skipping"
+      ;;
+    *)
+      log "#$issue: Unknown stage '$stage'"
+      ;;
+  esac
+}
+
+# Main loop
+log "Factory parallel runner starting (max $MAX_CONCURRENT concurrent)"
+log "Queue: $(get_queue | wc -l | tr -d ' ') issues"
+
+get_queue | while read -r issue; do
+  running=$(count_running)
+  if (( running >= MAX_CONCURRENT )); then
+    log "At capacity ($running/$MAX_CONCURRENT), waiting..."
+    break
+  fi
+  
+  stage=$(job_stage "$issue")
+  if [[ "$stage" == "needs-human" || "$stage" == "merged" || "$stage" == "rejected" ]]; then
+    continue  # Skip terminal states
+  fi
+  
+  log "#$issue: Stage=$stage, slots=$((MAX_CONCURRENT - running))/$MAX_CONCURRENT"
+done
+
+log "Parallel runner check complete"
