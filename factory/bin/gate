@@ -5,10 +5,11 @@ Usage:
   gate <job-id>            write round-N/checks.md; exit 0 on PASS, 1 on FAIL
   gate <job-id> --merge    same, as round-N/merge-checks.md (job merge runs it)
 
-The gate runs the main checkout's factory/checks.sh inside the job's worktree,
-so a branch can't change the checks it is judged by. It also fails when the
-branch modifies or deletes a file matching config.json `protected_paths`
-(fnmatch patterns, where `*` also matches `/`). Adding new files is fine.
+The gate reconstructs the job's exact tree in an isolated Kimchi Remote
+Workspace and runs the main checkout's factory/checks.sh there, so a branch
+can't change the checks it is judged by. It also fails when the branch modifies
+or deletes a file matching config.json `protected_paths` (fnmatch patterns,
+where `*` also matches `/`). Adding new files is fine.
 """
 
 import fnmatch
@@ -17,6 +18,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+import workspace
 
 REPO = Path(__file__).resolve().parents[2]
 FACTORY = REPO / "factory"
@@ -51,10 +54,10 @@ def protected_changes(worktree):
     return hits
 
 
-def run_checks(worktree):
+def run_checks(worktree, job_id="unknown"):
     start = time.monotonic()
-    res = subprocess.run(["bash", str(CHECKS)], cwd=worktree, capture_output=True, text=True)
-    return res.returncode, res.stdout + res.stderr, int(time.monotonic() - start)
+    code, log, _ = workspace.run_checks(worktree, CHECKS, CONFIG["base_branch"], job_id)
+    return code, log, int(time.monotonic() - start)
 
 
 def gate(job_id, merge):
@@ -65,7 +68,7 @@ def gate(job_id, merge):
     round_dir = FACTORY / "jobs" / job_id / f"round-{job['round']}"
     commit = git(worktree, "rev-parse", "HEAD").strip()
     protected = protected_changes(worktree)
-    code, log, seconds = run_checks(worktree)
+    code, log, seconds = run_checks(worktree, job_id)
     verdict = "PASS" if code == 0 and not protected else "FAIL"
     name = "merge-checks" if merge else "checks"
     (round_dir / f"{name}.log").write_text(log)
@@ -74,6 +77,9 @@ def gate(job_id, merge):
         f"checks.sh {'passed' if code == 0 else f'failed with exit {code}'} in {seconds}s",
         f"Protected paths: {'changed: ' + ', '.join(protected) if protected else 'none changed'}",
         f"Commit {commit[:7]}" + (", synced with the latest main before merging" if merge else ""),
+        "Execution: Kimchi Remote Workspace (remote only)",
+        f"Workspace: {workspace.last_run.get('workspace_id', 'not created')}",
+        f"Deletion: {workspace.last_run.get('deletion', 'not attempted')}",
     ]
     (round_dir / f"{name}.md").write_text(
         f"GATE: {verdict}\nCOMMIT: {commit}\n\n"
