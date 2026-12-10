@@ -128,6 +128,20 @@
     font-family: var(--mono); font-size: 11px; color: var(--faint);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
+  .phases {
+    margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line);
+    display: grid; gap: 5px; min-width: 0;
+  }
+  .phase-progress { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+  .phase { display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: 11px; }
+  .phase-title { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .phase-status { flex: none; font-family: var(--mono); font-size: 10px; color: var(--muted); }
+  .phase.completed .phase-status { color: var(--pass); }
+  .phase.active {
+    margin: 0 -5px; padding: 3px 5px; border-radius: 4px;
+    background: color-mix(in srgb, var(--active) 10%, transparent);
+  }
+  .phase.active .phase-title, .phase.active .phase-status { color: var(--active); font-weight: 600; }
   .rounds { margin-top: 10px; display: grid; gap: 5px; }
   .round { display: flex; align-items: center; gap: 4px; }
   .round .r { font-family: var(--mono); font-size: 10px; color: var(--faint); width: 20px; }
@@ -429,6 +443,22 @@ function links(job) {
   return out.join('')
 }
 
+function phaseBreakdown(job) {
+  if (!Array.isArray(job.phases) || job.phases.length === 0) return ''
+  const completed = job.phases.filter((phase) => phase.status === 'completed').length
+  const rows = job.phases.map((phase, index) => {
+    const status = String(phase.status)
+    const cls = ['completed', 'active', 'pending'].includes(status) ? status : ''
+    return `<div class="phase ${cls}"${status === 'active' ? ' aria-current="step"' : ''}>
+      <span class="phase-title">${index + 1}. ${esc(phase.title)}</span>
+      <span class="phase-status">${esc(status)}</span>
+    </div>`
+  }).join('')
+  return `<div class="phases" aria-label="Phase progress">
+    <div class="phase-progress">${completed}/${job.phases.length} complete</div>${rows}
+  </div>`
+}
+
 function card(job, rounds, runningNow = false) {
   const live = LIVE.has(job.stage)
   const human = job.stage === 'needs-human'
@@ -459,6 +489,7 @@ function card(job, rounds, runningNow = false) {
         <div class="running-detail"><span>Agent</span><span class="agents">${activeAgents(job)}</span></div>
         <div class="running-detail"><span>Tokens</span><span>${esc(formatTokens(job.tokens_total))}</span></div>
       </div>` : ''}
+      ${phaseBreakdown(job)}
       ${rounds.length ? `<div class="rounds">${rounds.join('')}</div>` : ''}
       <div class="meta">${meta}</div>
       ${human ? `<div class="hint">${job.pr ? `merge PR #${job.pr} to approve<br>` : ''}or give feedback: /factory &lt;anything&gt;</div>` : ''}
