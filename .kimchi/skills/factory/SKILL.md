@@ -34,7 +34,9 @@ approver (opus)    → APPROVE: sync origin/<base>, gate, gh pr merge
 
 A job has at most `max_rounds` build rounds (`config.json`); a round is one
 build → gate → review pass. `factory/bin/job advance` sends the job to
-`needs-human` instead of another round when the last one fails.
+`needs-human` instead of another round when the last one fails. Execution
+retries in `factory/retries.json` are a separate budget and never consume a
+build round.
 
 ## Files
 
@@ -44,6 +46,7 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 
 ```
 <repo>/factory/config.json                     concurrency, rounds, labels, routing, prices
+<repo>/factory/retries.json                    execution retry budgets and initial backoff
 <repo>/factory/checks.sh                       the repo's checks; the gate runs it
 <repo>/factory/bin/job                         the only writer of job.json
 <repo>/factory/bin/gate                        runs checks.sh in a worktree → round-N/checks.md
@@ -100,13 +103,64 @@ Name the builder `builder-<id>`. Resume it with `resume_subagent` to that name
 when this session spawned it; otherwise spawn a new `builder` with that name.
 Start every message to it with `<header>` too.
 
+## Handling execution failures
+
+Use this same procedure at every stage when an Agent crashes or times out, a
+tool fails, an expected agent output is missing or malformed, `factory/bin/job`
+exits 2, or `factory/bin/gate` exits 2. Call one of:
+
+```bash
+factory/bin/job retry <id> <stage> "<concise tool/stderr error>"
+factory/bin/job retry <id> review --target <reviewer> "<concise error>"
+```
+
+The stage must still be the job's running stage; use `merging` for an
+execution-error exit from `job merge`. Do not pass prompts, transcripts, whole
+check logs or secrets as the error. `job retry` validates
+`factory/retries.json`, appends to `job.json` `retries`, and persists the active
+stage/round/target counter **before** sleeping. Its first line is either:
+
+- `RETRY: ... <n>/<max> ...`: the requested backoff has elapsed. Rerun only the
+  failed operation in the same stage and round. Resume a failed builder where
+  supported and tell it to inspect its existing worktree before continuing;
+  respawn stateless intake, spec, approver and reviewer attempts. Retry only
+  the failed reviewer target, never reviewers with a valid verdict this round.
+  A gate retry uses the same commit and writes the same round's `checks.md`.
+- `EXHAUSTED: ...`: stop work on the job. The final failure is saved first,
+  then the normal escalation writes an `ESCALATE` `decision.md`, moves to
+  `needs-human`, comments on the PR (or issue without one), and applies the
+  existing needs-human label.
+
+With the committed configuration, the three retry waits are 60, 120 and 240
+seconds (1m, 2m, 4m) after the initial execution. Each stage has its own
+`max_retries`; zero exhausts on the first execution failure. Budgets reset
+after a successful stage transition and in a new round, while reviewer targets
+within a review round are independent. `job.json` `retries` is append-only:
+each entry has `stage`, `round`, `target`, `error`, `failed_at`, `max_retries`,
+`outcome`, and for `retry` entries `retry` and `delay_seconds`; an `exhausted`
+entry has no scheduled delay. Active counters are separate and cleared on
+transitions.
+
+Never call `job retry` for a deterministic `job` refusal (exit 1), gate exit
+1/FAIL, `NEEDS-INFO`, `REJECT`, `STATUS: BLOCKED`, reviewer `CHANGES`, approver
+`ESCALATE`, a merge conflict, or a post-sync gate failure. Their transitions
+and normal round consumption are unchanged. Exit 2 from `job` means a
+stage-critical subprocess, tool, Git or GitHub operation failed; exit 1 remains
+a validation or transition refusal.
+
+**Retry resume behavior.** A new orchestrator session reads both append-only
+history and `retry_active`, re-enters the current stage, and does not reset a
+budget merely because the old session stopped. Continue the failed operation
+with its remaining budget; no durable timer survives a kill during backoff.
+
 ## Advancing a job
 
 Each step below runs when the previous agent or script finishes. Report one
 short line per transition, e.g. `004-dark-mode #12: gate PASS → reviewing (code, ux, ui)`.
 
-**intake.** Spawn `intake` with `<header>`. When it returns, read its
-decision:
+**intake.** Spawn `intake` with `<header>`. On an agent failure or missing or
+malformed `intake.md`, use **Handling execution failures** with stage `intake`.
+When it returns a valid decision, read it:
 
 - `ACCEPT`: run `factory/bin/route <id>`, then `factory/bin/job advance <id> spec`
   (it comments on the issue and creates the worktree). Go to **spec**.
@@ -114,20 +168,25 @@ decision:
   the author replies.
 - `REJECT`: `factory/bin/job advance <id> rejected`.
 
-**spec.** Spawn `spec-writer` with `<header>`. When it returns,
-`factory/bin/job advance <id> build` and go to **build**.
+**spec.** Spawn `spec-writer` with `<header>`. On an agent failure or missing
+`spec.md`, use the shared failure procedure with stage `spec`. When it returns
+a valid spec, `factory/bin/job advance <id> build` and go to **build**.
 
 **build.** Spawn or resume `builder-<id>` with
 `<header> Build round <N>. Port: <port>.` plus what this round is for: the
 gate's `round-<N-1>/checks.md`, the reviews in `round-<N-1>/`, or
-`feedback-<k>.md`. When it returns, read `build.md`'s first line:
+`feedback-<k>.md`. On an agent failure or missing or malformed `build.md`, use
+the shared failure procedure with stage `build` and resume that builder. When
+it returns a valid build, read `build.md`'s first line:
 
 - `STATUS: READY`: `factory/bin/job advance <id> gate`, then go to **gate**. If
   `advance` refuses (nothing pushed, no PR, a dirty tree), resume the builder
   once with the refusal. If it refuses again, stop this job and tell the user.
 - `STATUS: BLOCKED`: `factory/bin/job advance <id> needs-human`.
 
-**gate.** Run `factory/bin/gate <id>`. It prints `GATE: PASS` or `GATE: FAIL`.
+**gate.** Run `factory/bin/gate <id>`. Exit 2 uses the shared failure
+procedure with stage `gate`; exit 0 and 1 are verdicts, not execution errors.
+It prints `GATE: PASS` or `GATE: FAIL`.
 
 - PASS: `factory/bin/job advance <id> review` and go to **review**.
 - FAIL: `factory/bin/job advance <id> build`. If it refuses because this was the
@@ -140,8 +199,11 @@ gate's `round-<N-1>/checks.md`, the reviews in `round-<N-1>/`, or
 message**, so they run in parallel: `subagent_type` `reviewer-<r>`, model from
 the same map (use full Kimchi model ID like `kimchi-dev/anthropic/claude-haiku-5-5`),
 prompt `<header> Review round <N>.` plus the port for `ux` and `ui`. 
-**WAIT FOR ALL.** Each time one finishes, run `factory/bin/job sync <id>` so 
-the dashboard fills in. When every reviewer has finished:
+**WAIT FOR ALL.** On a reviewer failure or invalid verdict, use the shared
+failure procedure with stage `review` and that reviewer as `--target`; keep
+other valid verdicts. Each time one finishes successfully, run
+`factory/bin/job sync <id>` so the dashboard fills in. When every reviewer has
+finished:
 
 - all PASS: `factory/bin/job advance <id> approve`, then spawn `approver` with
   `<header> PR: #<pr>. Final round: <N>.`
@@ -149,11 +211,14 @@ the dashboard fills in. When every reviewer has finished:
   refuses because this was the last round), then resume the builder:
   `Round <N-1> reviews are in round-<N-1>/. Address every VERDICT: CHANGES, push, and update build.md for round <N>.`
 
-**approve.** When the approver returns, read `decision.md`'s first line:
+**approve.** On an approver failure or missing or malformed `decision.md`, use
+the shared failure procedure with stage `approve`. When it returns a valid
+decision, read `decision.md`'s first line:
 
 - `APPROVE`: `factory/bin/job merge <id>`. It syncs the branch with the base,
-  runs the gate again, pushes, and merges the PR, ending in `merged`. If any
-  of that fails it moves the job to `needs-human` and says why.
+  runs the gate again, pushes, and merges the PR, ending in `merged`. Exit 2
+  uses the shared failure procedure with stage `merging`. A merge conflict or
+  post-sync gate FAIL still moves immediately to `needs-human` and says why.
 - `ESCALATE`: `factory/bin/job advance <id> needs-human`. It marks the PR ready,
   posts the decision on it and labels the issue `factory:needs-human`.
 
