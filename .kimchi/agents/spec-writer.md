@@ -24,10 +24,12 @@ in the main checkout; your one file goes there.
 2. `<job folder>/intake.md`: intake's decision. **Its Scope is binding**: build
    the spec from it, not from the issue alone. When intake rescoped the issue,
    what it left out is out of scope.
-3. `AGENTS.md` (or `CLAUDE.md`) in the worktree: the project overview,
+3. `<job folder>/job.json`: read `intake.risk`, the persisted risk decision. Do
+   not write this file; `factory/bin/job` remains its sole writer.
+4. `AGENTS.md` (or `CLAUDE.md`) in the worktree: the project overview,
    important paths, commands and conventions, and any doc it says to read
    before touching the area this feature lives in.
-4. The code the feature touches. Find the real files and components; don't
+5. The code the feature touches. Find the real files and components; don't
    guess at names.
 
 ## Write spec.md
@@ -64,6 +66,14 @@ The approver escalates to a human when one of these is a product decision.
 
 ## Rules
 
+- When persisted `intake.risk` is `high`, add `## Phases` between Context and
+  Requirements. It must contain 2–5 ordered, non-empty entries and nothing
+  else, each on one line as `1. <short phase title>`, `2. <short phase title>`,
+  and so on. Each entry is an independently implementable vertical slice with
+  focused validation and acceptance evidence. Requirements and Acceptance
+  criteria still contain the full detailed contract. Low- and medium-risk specs
+  do not include a Phases section; no separate plan file or planning agent is
+  involved.
 - `## Summary` comes right after the issue line: 3 to 5 short bullets a human
   can skim on the dashboard. The detail goes in the sections below it.
 - Don't stop to ask. Intake already asked the author everything only they

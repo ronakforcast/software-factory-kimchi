@@ -60,6 +60,17 @@ Each job works in its own git worktree, a full checkout of the repo at
 `.worktrees/<job-id>` (gitignored). A tool run from the repo root that doesn't
 read `.gitignore` sees those copies too; exclude `.worktrees/` in its config.
 
+### High-risk sequential phases
+
+Intake `RISK: high` makes the spec writer define 2–5 ordered vertical slices in
+`## Phases`. `factory/bin/job` initializes them at `spec → build`; the builder
+validates and commits the active slice, then checkpoints it with
+`factory/bin/job phase <job> complete`. `job.json` is the resume source after
+an orchestrator or agent restart: skip completed entries and continue at
+`current_phase`. The build cannot enter the gate until every entry is complete.
+The **local** `factory/dashboard.html` displays pending, active and completed
+phases. Low- and medium-risk jobs remain unphased.
+
 ### Commands
 
 ```

@@ -113,6 +113,22 @@ The registry is optional. If `factory/repos.json` is absent, the dashboard reads
 | `/factory run` | Process all queued `factory` issues |
 | `/factory run 5` | Process issue #5 specifically |
 | `/factory <feedback>` | Give feedback on current job |
+| `factory/bin/job phase <job> complete` | Checkpoint the active phase after its validation and commit |
+
+## High-risk sequential phases
+
+An intake risk of `high` requires 2–5 ordered vertical slices in the spec's
+`## Phases` section. The builder implements one active slice at a time, runs
+its focused checks, commits it, and then uses the checkpoint command above.
+`factory/bin/job`, the sole `job.json` writer, advances the plan and prevents
+an unfinished build from entering the gate. After a factory or agent restart,
+`job.json` is the resume source: skip completed phases, inspect the current
+phase's work and commits, and continue at `current_phase`. Low- and
+medium-risk jobs remain unphased.
+
+The **local** dashboard (`factory/dashboard.html`) displays every pending,
+active and completed phase and its progress. GitHub Projects does not store or
+display this breakdown.
 
 ## GitHub Board
 

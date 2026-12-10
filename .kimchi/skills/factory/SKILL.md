@@ -38,6 +38,16 @@ build → gate → review pass. `factory/bin/job advance` sends the job to
 retries in `factory/retries.json` are a separate budget and never consume a
 build round.
 
+Intake `RISK: high` enables sequential factory-owned phases. The spec writer
+puts 2–5 vertical slices in `## Phases`; `spec → build` saves them in
+`job.json` as `phases` (`title` plus `completed`, `active` or `pending`) and a
+one-based `current_phase` (`0` means all complete). The builder validates and
+commits one active slice, then runs `factory/bin/job phase <id> complete` to
+checkpoint it and activate the next. Only `factory/bin/job` writes this state.
+A build cannot enter the gate until every phase is complete. The local
+`factory/dashboard.html` reads the same fields and displays the breakdown;
+GitHub Projects does not contain phase data.
+
 ## Files
 
 `<repo>` is the main checkout (`git rev-parse --show-toplevel` from your
@@ -170,18 +180,22 @@ When it returns a valid decision, read it:
 
 **spec.** Spawn `spec-writer` with `<header>`. On an agent failure or missing
 `spec.md`, use the shared failure procedure with stage `spec`. When it returns
-a valid spec, `factory/bin/job advance <id> build` and go to **build**.
+a valid spec, `factory/bin/job advance <id> build` and go to **build**. For
+high-risk work, this transition initializes the ordered phases; a missing or
+malformed plan is refused, so send the spec writer back to correct it.
 
 **build.** Spawn or resume `builder-<id>` with
 `<header> Build round <N>. Port: <port>.` plus what this round is for: the
 gate's `round-<N-1>/checks.md`, the reviews in `round-<N-1>/`, or
-`feedback-<k>.md`. On an agent failure or missing or malformed `build.md`, use
-the shared failure procedure with stage `build` and resume that builder. When
-it returns a valid build, read `build.md`'s first line:
+`feedback-<k>.md`. For a phased build, also include the current phase
+number/total and title from `job.json` (or that all phases are complete). On an
+agent failure or missing or malformed `build.md`, use the shared failure
+procedure with stage `build` and resume that builder. When it returns a valid
+build, read `build.md`'s first line:
 
 - `STATUS: READY`: `factory/bin/job advance <id> gate`, then go to **gate**. If
-  `advance` refuses (nothing pushed, no PR, a dirty tree), resume the builder
-  once with the refusal. If it refuses again, stop this job and tell the user.
+  `advance` refuses (nothing pushed, no PR, a dirty tree, or an incomplete
+  phase), resume the builder once with the refusal. If it refuses again, stop this job and tell the user.
 - `STATUS: BLOCKED`: `factory/bin/job advance <id> needs-human`.
 
 **gate.** Run `factory/bin/gate <id>`. Exit 2 uses the shared failure
@@ -251,7 +265,11 @@ then moves the job to `merged`; stop any agents still running for it.
 **Resuming.** State lives in files, so a new session picks up where a dead one
 stopped. For a `resume` job, run its stage's step again: `intake` and `spec`
 respawn their agent; `build` spawns a new builder told it is resuming (it reads
-`build.md` and `git log` to see how far the last one got); `gate` runs the
+`build.md` and `git log` to see how far the last one got). For a phased build,
+explicitly direct it to skip `completed` entries, inspect any uncommitted work
+in the current phase and `git log`, and continue at `current_phase`; include
+the current phase number/total and title in its prompt. A same-session
+`resume_subagent` remains suitable for ordinary gate/review fixes. `gate` runs the
 gate; `review` spawns only the reviewers whose `review-<r>.md` is missing in
 the current round; `approve` respawns the approver; `merging` runs
 `factory/bin/job merge <id>`. A `needs-info` job the author has answered shows

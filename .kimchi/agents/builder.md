@@ -54,6 +54,34 @@ other jobs.
   can't be met without changing a protected file, write a BLOCKED build.md
   that says which file and why.
 
+## Sequential phases for high-risk jobs
+
+Read `<job folder>/job.json`. A non-empty `phases` array is an ordered plan for
+this build; `current_phase` is its one-based active entry, or zero when all are
+complete. Match the active title to the `## Phases` entry in `spec.md`. Jobs
+with absent or empty phase data follow the ordinary whole-spec workflow.
+
+For a phased build, work on only the active vertical slice. Skip `completed`
+entries and never redo their committed work merely because a later phase is
+active. On a restart, inspect `git log` and any uncommitted work in the current
+phase before continuing. Run the slice's focused validation and inspect its
+acceptance evidence, then commit that slice. Only after the commit succeeds,
+checkpoint it through the sole state writer:
+
+```bash
+<main checkout>/factory/bin/job phase <job-id> complete
+```
+
+The command saves the completed entry and activates the next one; reload
+`job.json` and continue there. Never edit `job.json` directly. Do not checkpoint
+a failed or blocked slice, and never skip, reorder or reopen phases.
+
+After every entry is `completed` and `current_phase` is zero, run the full
+existing validation, push/open the draft PR, and write READY `build.md` as
+below. Its acceptance evidence and round log must name each phase check.
+Later gate/review rounds fix the integrated change without resetting or
+reopening completed phases.
+
 ## Test
 
 Run `bash <main checkout>/factory/checks.sh` from the worktree
