@@ -1,0 +1,22 @@
+# Software Factory runtime state
+/factory/jobs/
+/.worktrees/
+
+# macOS
+.DS_Store
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Node.js (if applicable)
+node_modules/
+npm-debug.log*
+
+# Python (if applicable)
+__pycache__/
+*.pyc
+.venv/
+venv/

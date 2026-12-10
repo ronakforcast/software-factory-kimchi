@@ -1,0 +1,83 @@
+# Project Guide
+
+This is a software factory project powered by Kimchi.
+
+## Setup
+
+This is a fresh project. Add your project-specific setup instructions here:
+
+```bash
+# Example: Install dependencies
+# npm install
+# pip install -e ".[dev]"
+```
+
+## Validation Commands
+
+Add your project's test, lint, and build commands to `factory/checks.sh`.
+
+## Software Factory
+
+`/factory run` builds every open GitHub issue labeled `factory` through
+intake → spec → build → gate → review → approve, one PR per issue. State is in
+`factory/jobs/` (gitignored); `factory/bin/job` is its only writer. Checks:
+`factory/checks.sh`. Dashboard: `cd factory && python3 -m http.server`, then
+open http://localhost:8000/dashboard.html.
+
+Each job works in its own git worktree, a full checkout of the repo at
+`.worktrees/<job-id>` (gitignored). A tool run from the repo root that doesn't
+read `.gitignore` sees those copies too; exclude `.worktrees/` in its config.
+
+### Commands
+
+```
+/factory run          drain the queue: every open `factory` issue, concurrency at a time
+/factory run <n>      run one issue now
+/factory <anything>   talk to the factory: ask about jobs, give feedback, file a feature
+```
+
+### Pipeline
+
+```
+issues labeled `factory`
+        │
+        ▼
+intake (fable) ── NEEDS-INFO → asks the author on the issue, waits for a reply
+        │         REJECT     → says why on the issue, removes the label
+        ▼ ACCEPT, maybe rescoped; rates risk + surfaces
+route (script)    picks reviewers and models from config.json
+        ▼
+spec-writer (opus) → spec.md
+        ▼
+builder (opus) → commits, pushes, opens a draft PR "Closes #n"
+        ▼            ▲
+gate (script) ─FAIL──┤  factory/checks.sh; no reviewer runs on a failing build
+        ▼ PASS       │
+reviewers ─CHANGES───┘  code (haiku | sonnet), + ux & ui on UI changes, + security
+        ▼ all PASS
+approver (opus) ── APPROVE  → sync with main, gate again, gh pr merge
+                └─ ESCALATE → PR ready for you, issue labeled factory:needs-human
+```
+
+## Project Structure
+
+```
+.kimchi/
+  skills/factory/SKILL.md     the orchestrator: queue, concurrency, the pipeline
+  agents/
+    intake.md                 fable    worth building? at what scope? risk + surfaces
+    spec-writer.md            opus     spec.md
+    builder.md                opus     code, commits, the PR, build.md
+    reviewer-code.md          routed   correctness, simplicity, tests
+    reviewer-security.md      opus     only when intake flags `security`
+    reviewer-ux.md            sonnet   only when intake flags `ui`
+    reviewer-ui.md            haiku    only when intake flags `ui`
+    approver.md               opus     APPROVE or ESCALATE
+factory/
+  config.json                 concurrency, rounds, labels, routing, protected paths, prices
+  checks.sh                   your repo's checks (add your commands here)
+  bin/job                     the only writer of job.json; refuses illegal moves; merges
+  bin/gate                    runs checks.sh in a job's worktree → round-N/checks.md
+  bin/route                   risk + surfaces → the job's reviewers and models
+  dashboard.html              the board
+```
