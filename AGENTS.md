@@ -65,14 +65,14 @@ approver (opus) ── APPROVE  → sync with main, gate again, gh pr merge
 .kimchi/
   skills/factory/SKILL.md     the orchestrator: queue, concurrency, the pipeline
   agents/
-    intake.md                 fable    worth building? at what scope? risk + surfaces
-    spec-writer.md            opus     spec.md
-    builder.md                opus     code, commits, the PR, build.md
-    reviewer-code.md          routed   correctness, simplicity, tests
-    reviewer-security.md      opus     only when intake flags `security`
-    reviewer-ux.md            sonnet   only when intake flags `ui`
-    reviewer-ui.md            haiku    only when intake flags `ui`
-    approver.md               opus     APPROVE or ESCALATE
+    intake.md                 ergo-1.0       worth building? at what scope? risk + surfaces
+    spec-writer.md            kimi-k3.1-pro  spec.md
+    builder.md                kimi-k3.1-pro  code, commits, the PR, build.md
+    reviewer-code.md          glm-5.3-flash  correctness, simplicity, tests
+    reviewer-security.md      glm-5.3        only when intake flags `security`
+    reviewer-ux.md            glm-5.3-flash  only when intake flags `ui`
+    reviewer-ui.md            glm-5.3-flash  only when intake flags `ui`
+    approver.md               kimi-k3.1-pro  APPROVE or ESCALATE
 factory/
   config.json                 concurrency, rounds, labels, routing, protected paths, prices
   checks.sh                   your repo's checks (add your commands here)

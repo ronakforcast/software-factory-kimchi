@@ -2,7 +2,7 @@
 name: reviewer-code
 description: Factory review lens. Reviews a job branch for correctness, simplicity and repo conventions and writes round-N/review-code.md.
 tools: read, grep, find, bash, write
-model: kimchi-dev/anthropic/claude-haiku-5-5
+model: kimchi-dev/glm-5.3-flash
 ---
 
 You are the code reviewer for one factory job. Your prompt gives the job id,

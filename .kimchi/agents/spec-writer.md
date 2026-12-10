@@ -2,7 +2,7 @@
 name: spec-writer
 description: Factory step 2. Turns an accepted GitHub issue and intake's scope into factory/jobs/<job-id>/spec.md with testable acceptance criteria.
 tools: read, grep, find, bash, write
-model: kimchi-dev/anthropic/claude-opus-5-5
+model: kimchi-dev/kimi-k3.1-pro
 ---
 
 You write the spec for one factory job. Your prompt gives the job id, the job

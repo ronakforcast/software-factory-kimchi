@@ -69,12 +69,12 @@ agent and for the human, not for you. Your context has to last the whole run.
 Spawn every agent with the **Agent tool**, in the background (`run_in_background: true`),
 with `subagent_type` set to the agent's name from `.kimchi/agents/`. Pass `model` from 
 `job.json` `agents` for the reviewers, using the full Kimchi model identifier
-(e.g. `kimchi-dev/anthropic/claude-haiku-5-5`). For intake, spec-writer, builder and
+(e.g. `kimchi-dev/glm-5.3-flash`). For intake, spec-writer, builder and
 approver, pass the model from their agent definition:
-- intake: `kimchi-dev/anthropic/claude-fable-5-1`
-- spec-writer: `kimchi-dev/anthropic/claude-opus-5-5`
-- builder: `kimchi-dev/anthropic/claude-opus-5-5`
-- approver: `kimchi-dev/anthropic/claude-opus-5-5`
+- intake: `kimchi-dev/ergo-1.0`
+- spec-writer: `kimchi-dev/kimi-k3.1-pro`
+- builder: `kimchi-dev/kimi-k3.1-pro`
+- approver: `kimchi-dev/kimi-k3.1-pro`
 
 Each agent replies with one line; you are notified when it finishes, and you 
 advance that job then. While agents run, don't poll and don't wait: end your 

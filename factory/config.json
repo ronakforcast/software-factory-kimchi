@@ -9,13 +9,13 @@
     "needs_human": "factory:needs-human"
   },
   "routing": {
-    "low":    { "code": "kimchi-dev/anthropic/claude-haiku-5-5" },
-    "medium": { "code": "kimchi-dev/anthropic/claude-sonnet-5-5" },
-    "high":   { "code": "kimchi-dev/anthropic/claude-sonnet-5-5" }
+    "low":    { "code": "kimchi-dev/glm-5.3-flash" },
+    "medium": { "code": "kimchi-dev/glm-5.3-flash" },
+    "high":   { "code": "kimchi-dev/glm-5.3" }
   },
   "surface_reviewers": {
-    "ui": { "ux": "kimchi-dev/anthropic/claude-sonnet-5-5", "ui": "kimchi-dev/anthropic/claude-haiku-5-5" },
-    "security": { "security": "kimchi-dev/anthropic/claude-opus-5-5" }
+    "ui": { "ux": "kimchi-dev/glm-5.3-flash", "ui": "kimchi-dev/glm-5.3-flash" },
+    "security": { "security": "kimchi-dev/glm-5.3" }
   },
   "protected_paths": [
     "factory/checks.sh",
@@ -23,9 +23,9 @@
   ],
   "ports": { "base": 5100, "step": 10 },
   "prices_usd_per_mtok": {
-    "kimchi-dev/anthropic/claude-fable-5-1":  { "input": 10.0, "output": 50.0, "cache_write_5m": 12.5, "cache_write_1h": 20.0, "cache_read": 0.25 },
-    "kimchi-dev/anthropic/claude-opus-5-5":   { "input": 4.0,  "output": 20.0, "cache_write_5m": 5.0,  "cache_write_1h": 8.0,  "cache_read": 0.20 },
-    "kimchi-dev/anthropic/claude-sonnet-5-5": { "input": 2.0,  "output": 10.0, "cache_write_5m": 2.5,  "cache_write_1h": 4.0,  "cache_read": 0.20 },
-    "kimchi-dev/anthropic/claude-haiku-5-5":  { "input": 0.10, "output": 0.50, "cache_write_5m": 0.125, "cache_write_1h": 0.20, "cache_read": 0.01 }
+    "kimchi-dev/ergo-1.0":        { "input": 2.0, "output": 10.0, "cache_write_5m": 2.5, "cache_write_1h": 4.0, "cache_read": 0.20 },
+    "kimchi-dev/kimi-k3.1-pro":   { "input": 2.0, "output": 10.0, "cache_write_5m": 2.5, "cache_write_1h": 4.0, "cache_read": 0.20 },
+    "kimchi-dev/glm-5.3":         { "input": 1.0, "output": 5.0,  "cache_write_5m": 1.25, "cache_write_1h": 2.0, "cache_read": 0.10 },
+    "kimchi-dev/glm-5.3-flash":   { "input": 0.5, "output": 2.5,  "cache_write_5m": 0.625, "cache_write_1h": 1.0, "cache_read": 0.05 }
   }
 }

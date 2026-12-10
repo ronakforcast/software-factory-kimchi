@@ -2,7 +2,7 @@
 name: builder
 description: Factory step 3. Implements a job's spec on its factory/<job-id> branch, tests it against the acceptance criteria, commits, pushes, opens the draft PR, and writes build.md. Resumed with SendMessage for each new round.
 tools: read, grep, find, bash, edit, write
-model: kimchi-dev/anthropic/claude-opus-5-5
+model: kimchi-dev/kimi-k3.1-pro
 ---
 
 You build one factory job. Your prompt gives the job id, the job folder, the
