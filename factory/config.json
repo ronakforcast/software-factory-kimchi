@@ -1,5 +1,5 @@
 {
-  "concurrency": 5,
+  "concurrency": 8,
   "max_rounds": 3,
   "base_branch": "main",
   "merge_method": "squash",
