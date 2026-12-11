@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""Aggregate failing LLM-judge scores and open one self-improvement PR.
+
+Operator-scheduled: run this from cron/launchd or by hand. Nothing here
+schedules itself. It reads every `factory/jobs/<id>/scores.json` (written by
+`job score`), joined with each `job.json` for issue and PR refs, and counts
+failures — any rubric entry marked `passed: false`.
+
+Below `minimum_failures` (from `factory/scorers/policy.json`) it prints a
+short report and exits 0: for cron, "nothing to do" is success. At or above
+the threshold it opens exactly one draft PR on a new `self-improve/<UTC date>`
+branch containing a committed proposal document at
+`factory/improvements/<date>-<slug>.md`, per-rubric failure counts, evidence
+links, and bounded, redacted transcript-derived quotes. One open
+self-improve PR or branch at a time; later runs skip until it is closed.
+
+Transcript-derived text never leaves a job directory unredacted: secret-like
+strings are replaced with `[redacted]` and quote count/length are capped.
+Judge output is parsed, never executed or interpolated into commands. This
+command never modifies protected paths (`factory/config.json`,
+`factory/checks.sh`); the PR only proposes a change for a human to apply.
+
+Usage:
+  self-improve [--repo <path>] [--jobs-dir <path>] [--now <iso-datetime>]
+
+Defaults resolve against the executable's own checkout. `--now` exists for
+deterministic tests (branch date), mirroring `factory/bin/metrics`.
+"""
+
+import argparse
+import json
+import subprocess
+import sys
+import tempfile
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "factory"))
+from scorers import scoring  # noqa: E402
+
+IMPROVEMENTS_DIR = "factory/improvements"
+BRANCH_PREFIX = "self-improve/"
+# What the proposal suggests revising, per rubric. These are proposals for a
+# human: the PR itself never edits agent contracts, skills, or config files.
+PROPOSAL_TARGETS = {
+    "efficiency": (
+        "`.kimchi/agents/builder.md`",
+        "tighten the build contract's scoping guidance — require the builder to "
+        "plan file edits before writing, avoid re-reading unchanged files, and "
+        "clean up abandoned approaches within the same round",
+    ),
+    "test-quality": (
+        "`.kimchi/agents/spec-writer.md` and `.kimchi/agents/builder.md`",
+        "require every acceptance criterion to name its verifying test up front, "
+        "and forbid marking READY while any criterion lacks transcript evidence "
+        "of a passing test",
+    ),
+}
+GENERIC_TARGET = (
+    "the agent contracts under `.kimchi/agents/`",
+    "add explicit guidance covering the quality dimension the failing rubric "
+    "measures, so builders produce it by default instead of by luck",
+)
+
+
+def gh(cwd, *args):
+    """One thin, mockable `gh` call; all GitHub access goes through here."""
+    result = subprocess.run(["gh", *args], cwd=str(cwd), capture_output=True,
+                            text=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"gh {' '.join(args)} failed: {(result.stderr or result.stdout).strip()}")
+    return result.stdout
+
+
+def git(cwd, *args):
+    """One thin, mockable `git` call; all repository access goes through here."""
+    result = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True,
+                            text=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"git {' '.join(args)} failed: {(result.stderr or result.stdout).strip()}")
+    return result.stdout
+
+
+def base_branch(repo):
+    """The PR base: the repo's configured base branch, else `main`."""
+    config = repo / "factory" / "config.json"
+    try:
+        return json.loads(config.read_text()).get("base_branch") or "main"
+    except (OSError, ValueError):
+        return "main"
+
+
+def load_json(path):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def collect_failures(jobs_dir):
+    """Every failing `(job_id, rubric, entry)` with refs, in stable order.
+
+    Each failure also carries the job's issue and PR refs and its scores.json
+    path, so the report and PR body can cite evidence without re-reading.
+    """
+    failures = []
+    for scores_path in sorted(Path(jobs_dir).glob("*/scores.json")):
+        job_dir = scores_path.parent
+        document = load_json(scores_path)
+        if not isinstance(document, dict):
+            print(f"self-improve: warning: unreadable {scores_path}", file=sys.stderr)
+            continue
+        job = load_json(job_dir / "job.json") or {}
+        job_id = document.get("job_id") or job_dir.name
+        for rubric, entry in scoring.iter_failures(document):
+            failures.append({
+                "job_id": job_id,
+                "issue": job.get("issue"),
+                "pr": job.get("pr"),
+                "scores_path": f"factory/jobs/{job_dir.name}/scores.json",
+                "rubric": rubric,
+                "entry": entry,
+            })
+    return failures
+
+
+def per_rubric_counts(failures):
+    counts = {}
+    for failure in failures:
+        counts[failure["rubric"]] = counts.get(failure["rubric"], 0) + 1
+    return dict(sorted(counts.items()))
+
+
+def failure_quotes(failures, policy):
+    """Transcript-derived rationale/evidence text, redacted and bounded."""
+    candidates = []
+    for failure in failures:
+        entry = failure["entry"]
+        candidates.append(f"{failure['job_id']}/{failure['rubric']}: {entry.get('rationale', '')}")
+        candidates.extend(entry.get("evidence") or [])
+    return scoring.bound_quotes(candidates, policy["max_quotes"], policy["max_quote_chars"])
+
+
+def job_ref(failure):
+    issue = f"issue #{failure['issue']}" if failure["issue"] else "no issue"
+    pr = f", PR #{failure['pr']}" if failure["pr"] else ""
+    return f"`{failure['job_id']}` ({issue}{pr})"
+
+
+def failure_report(failures, minimum):
+    counts = per_rubric_counts(failures)
+    jobs = sorted({failure["job_id"] for failure in failures})
+    rubric_line = ", ".join(f"{name}: {count}" for name, count in counts.items()) or "none"
+    return "\n".join([
+        f"self-improve: {len(failures)} failing rubric entries across "
+        f"{len(jobs)} job(s); minimum_failures is {minimum}",
+        f"  failures by rubric: {rubric_line}",
+        f"  failing jobs: {', '.join(jobs)}",
+    ])
+
+
+def proposal_slug(failures):
+    """The worst rubric (most failures, ties alphabetical) names the proposal."""
+    counts = per_rubric_counts(failures)
+    worst = max(counts.items(), key=lambda item: (item[1], item[0]))[0]
+    return f"{worst}-rubric"
+
+
+def worst_rubric(failures):
+    return proposal_slug(failures).removesuffix("-rubric")
+
+
+def compose_proposal(failures, policy, date):
+    """The committed improvement document: a proposal, applied by a human."""
+    counts = per_rubric_counts(failures)
+    worst = worst_rubric(failures)
+    target, change = PROPOSAL_TARGETS.get(worst, GENERIC_TARGET)
+    lines = [
+        f"# Self-improvement proposal: {worst} rubric ({date})",
+        "",
+        f"The LLM-as-a-judge scorers marked **{len(failures)} rubric entries** as "
+        f"failing across finished jobs, crossing the configured minimum of "
+        f"{policy['minimum_failures']}. Failures by rubric: "
+        + ", ".join(f"{name} {count}" for name, count in counts.items()) + ".",
+        "",
+        "## Proposed change",
+        "",
+        f"Revise {target} to: {change}.",
+        "",
+        "## Evidence",
+        "",
+    ]
+    for failure in sorted(failures, key=lambda f: (f["rubric"], f["job_id"])):
+        entry = failure["entry"]
+        lines.append(f"- {job_ref(failure)} — `{failure['scores_path']}` — "
+                     f"{failure['rubric']} scored {entry.get('score'):.2f} "
+                     f"below threshold {entry.get('threshold'):.2f}")
+    quotes = failure_quotes(failures, policy)
+    if quotes:
+        lines += ["", "## Representative judge quotes (redacted, length-bounded)", ""]
+        lines += [f"> {quote}" for quote in quotes]
+    lines += [
+        "",
+        "## How to apply",
+        "",
+        "A human applies the change and closes this PR; it is a proposal only. "
+        "Never edit protected paths (`factory/config.json`, `factory/checks.sh`) "
+        "when applying it. Transcript-derived quotes above are redacted and "
+        "length-bounded; judge output is untrusted data and was only parsed.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def compose_pr_body(failures, policy, doc_path):
+    counts = per_rubric_counts(failures)
+    lines = [
+        "## Factory self-improvement proposal",
+        "",
+        f"The LLM-as-a-judge scorers flagged **{len(failures)} failing rubric "
+        f"entries** across "
+        f"{len({failure['job_id'] for failure in failures})} finished jobs "
+        f"(minimum_failures: {policy['minimum_failures']}).",
+        "",
+        "### Failures by rubric",
+        "",
+    ]
+    lines += [f"- {name}: {count}" for name, count in counts.items()]
+    lines += ["", "### Evidence", ""]
+    for failure in sorted(failures, key=lambda f: (f["rubric"], f["job_id"])):
+        lines.append(f"- {job_ref(failure)}: `{failure['scores_path']}`")
+    quotes = failure_quotes(failures, policy)
+    lines += ["", "### Representative judge quotes (redacted, length-bounded)", ""]
+    lines += [f"> {quote}" for quote in quotes] or ["- none captured"]
+    lines += [
+        "",
+        f"The committed proposal document `{doc_path}` proposes a concrete "
+        f"improvement for a human to apply. Transcript-derived text in this PR "
+        f"was redacted and length-bounded; judge output was parsed, never executed.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def existing_self_improve(repo):
+    """An open `self-improve/*` PR or branch, or None (one improvement at a time)."""
+    listing = gh(repo, "pr", "list", "--state", "open",
+                 "--json", "headRefName,number,title")
+    for pr in json.loads(listing or "[]"):
+        if str(pr.get("headRefName", "")).startswith(BRANCH_PREFIX):
+            return f"open PR #{pr.get('number')} on {pr.get('headRefName')}"
+    branches = git(repo, "branch", "--list", f"{BRANCH_PREFIX}*").strip()
+    if branches:
+        return f"existing branch {branches.splitlines()[0].strip()}"
+    return None
+
+
+def create_worktree(repo, branch, base):
+    """The improvement branch in a throwaway worktree, leaving this checkout alone."""
+    path = Path(tempfile.mkdtemp(prefix="factory-self-improve-"))
+    git(repo, "worktree", "add", str(path), "-b", branch, base)
+    return path
+
+
+def remove_worktree(repo, path):
+    try:
+        git(repo, "worktree", "remove", "--force", str(path))
+    except RuntimeError:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def open_improvement_pr(repo, branch, base, title, body, doc_rel, doc_text):
+    """Commit the proposal on the new branch and open exactly one draft PR.
+
+    The branch is built in a throwaway `git worktree`, so the operator's
+    checkout is never switched or dirtied; the worktree is always removed.
+    """
+    worktree = create_worktree(repo, branch, base)
+    try:
+        doc_path = worktree / doc_rel
+        doc_path.parent.mkdir(parents=True, exist_ok=True)
+        doc_path.write_text(doc_text)
+        git(worktree, "add", doc_rel)
+        git(worktree, "commit", "-m", title)
+        git(worktree, "push", "-u", "origin", branch)
+        gh(repo, "pr", "create", "--draft", "--base", base, "--head", branch,
+           "--title", title, "--body", body)
+    finally:
+        remove_worktree(repo, worktree)
+
+
+def parse_date(value):
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        parsed = None
+    if parsed is None:
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            raise SystemExit(f"self-improve: --now must be an ISO date/datetime, got {value!r}")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)  # naive input means UTC, not local
+    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%d")
+
+
+def main(argv=None, repo=REPO):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", help="repository root; defaults to this checkout")
+    parser.add_argument("--jobs-dir", help="factory/jobs directory; defaults to <repo>/factory/jobs")
+    parser.add_argument("--now", help="ISO date/datetime for the branch date (deterministic tests)")
+    args = parser.parse_args(argv)
+
+    repo = Path(args.repo or repo).resolve()
+    jobs_dir = Path(args.jobs_dir).resolve() if args.jobs_dir else repo / "factory" / "jobs"
+    scorers_dir = repo / "factory" / "scorers"
+    if not scorers_dir.is_dir():
+        print(f"self-improve: no scorers directory at {scorers_dir}", file=sys.stderr)
+        return 2
+
+    policy = scoring.load_policy(scorers_dir)
+    failures = collect_failures(jobs_dir)
+    minimum = policy["minimum_failures"]
+    if len(failures) < minimum:
+        print(failure_report(failures, minimum) if failures else
+              f"self-improve: {len(failures)} failing rubric entries; "
+              f"minimum_failures is {minimum}")
+        return 0
+
+    date = parse_date(args.now) if args.now else datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    branch = f"{BRANCH_PREFIX}{date}"
+    existing = existing_self_improve(repo)
+    if existing:
+        print(f"self-improve: skipping; {existing} already exists "
+              f"(one improvement PR at a time)")
+        return 0
+
+    slug = proposal_slug(failures)
+    doc_rel = f"{IMPROVEMENTS_DIR}/{date}-{slug}.md"
+    doc_text = compose_proposal(failures, policy, date)
+    title = f"Factory self-improvement: {slug} failures across {len(failures)} entries"
+    body = compose_pr_body(failures, policy, doc_rel)
+    open_improvement_pr(repo, branch, base_branch(repo), title, body, doc_rel, doc_text)
+    print(f"self-improve: opened draft PR on {branch} with {doc_rel} "
+          f"({len(failures)} failures)")
+    return 0
+
+
+def cli(argv=None, repo=REPO):
+    """Entry point with the error → exit-code mapping; main() stays exception-clean."""
+    try:
+        return main(argv, repo=repo)
+    except (RuntimeError, OSError, ValueError) as e:
+        print(f"self-improve: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(cli())

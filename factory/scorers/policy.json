@@ -1,0 +1,7 @@
+{
+  "minimum_failures": 10,
+  "judge_model": "kimchi-dev/glm-5.3-flash",
+  "max_quotes": 5,
+  "max_quote_chars": 400,
+  "max_prompt_chars": 24000
+}

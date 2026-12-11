@@ -291,6 +291,65 @@ failure uses the existing controlled `needs-human` escalation, preserves other
 valid reviews, and consumes no build round. Persisted counters survive
 orchestrator restarts.
 
+## Scoring and self-improvement
+
+Finished jobs can be graded by an LLM-as-a-judge against rubrics in
+`factory/scorers/` (`efficiency.json`, `test-quality.json`, plus a shared
+`policy.json` for the judge model, minimum-failure threshold, and bounding
+caps). Scoring reads only the job-controlled session transcripts under
+`factory/jobs/<job-id>/sessions/`; judge-produced transcripts in
+`sessions/judge/` are excluded so re-scoring never grades its own output, and
+`job.json` is never written by scoring.
+
+```bash
+# Score one finished job (job id or issue number); always scores it,
+# regardless of sampling:
+python3 factory/bin/job score 030-add-llm-as-a
+
+# Batch mode: walk all finished jobs, applying each rubric's sampling_rate
+# deterministically:
+python3 factory/bin/job score
+```
+
+Scores land in `factory/jobs/<job-id>/scores.json` (per-rubric `score`,
+`threshold`, `passed`, redacted `rationale`, `model`, `scored_at`) and show up
+as a `scores` column in `job summary` (entries below threshold are marked
+`!`). A malformed judge reply fails loudly, names the job and rubric, and
+leaves any existing `scores.json` untouched.
+
+`factory/bin/self-improve` aggregates failing rubric entries across all
+`scores.json` files. Below `policy.json`'s `minimum_failures` (default 10) it
+prints a short report and exits 0 — cron-friendly. At or above the threshold
+it opens exactly one draft PR on a `self-improve/<UTC date>` branch with a
+committed proposal document under `factory/improvements/`, per-rubric failure
+counts, evidence links (job ids, scores paths, issue and PR refs), and
+redacted, length-bounded transcript quotes. It skips while an open
+self-improve PR or branch exists, and never edits protected paths — the PR
+proposes a change to an agent contract, a skill, or a non-protected config
+file; a human applies it.
+
+There is **no built-in scheduler**: the loop runs when you run it. Typical
+operator-managed schedules:
+
+```bash
+# cron — weeknights at 22:00, from the repo checkout:
+0 22 * * 1-5 cd /path/to/repo && python3 factory/bin/self-improve >> /tmp/self-improve.log 2>&1
+```
+
+```xml
+<!-- launchd — ~/Library/LaunchAgents/dev.factory.self-improve.plist -->
+<dict>
+  <key>Label</key><string>dev.factory.self-improve</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/path/to/repo/factory/bin/self-improve</string>
+  </array>
+  <key>WorkingDirectory</key><string>/path/to/repo</string>
+  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>22</integer></dict>
+</dict>
+```
+
 ## Quick Start
 
 ```bash
@@ -572,6 +631,8 @@ factory/
   tests/test_mcp.py          # Offline MCP usage and transcript tests
   tests/test_workspace.py    # Offline workspace lifecycle/security tests
   tests/test_brain.py        # Offline brain injection, write-gate, freshness tests
+  scorers/                   # LLM-as-a-judge rubrics, policy, and pure scoring helpers
+  bin/self-improve           # Failure aggregation into one improvement PR (operator-scheduled)
   bin/mcp_policy.py          # Shared MCP policy validation and argv
   bin/brain_policy.py        # Shared brain injection into agent prompts
   bin/brain                  # Doc freshness check and operator PR command

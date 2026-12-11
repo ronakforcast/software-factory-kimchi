@@ -23,7 +23,9 @@ Usage:
   job sync <job>                 refresh progress, reviews, gate and cost; publish the board
   job watch <job>                sync immediately and every 30 seconds while the job is active
   job teleport <job> poll        offer/monitor teleport once; synchronize a finished session
-  job summary [<job>...]         table of jobs: issue, stage, PR, cost, time
+  job score [<job>...]           score finished jobs' transcripts with the LLM judge;
+                                 explicit jobs always score, no args batches all finished
+  job summary [<job>...]         table of jobs: issue, stage, PR, cost, time, scores
 
 <job> is a job id (004-dark-mode) or an issue number (12).
 """
@@ -50,8 +52,10 @@ RETRIES = FACTORY / "retries.json"
 BUDGET = FACTORY / "budget.json"
 TELEPORT_CONFIG = FACTORY / "teleport.json"
 sys.path.insert(0, str(BIN))
+sys.path.insert(0, str(FACTORY))
 import workspace  # noqa: E402
 import reviewer_routing  # noqa: E402
+from scorers import scoring  # noqa: E402
 
 LABELS = CONFIG["labels"]
 BASE = CONFIG["base_branch"]
@@ -2101,10 +2105,134 @@ def elapsed(job):
     return f"{minutes // 60}h{minutes % 60:02d}m" if minutes >= 60 else f"{minutes}m"
 
 
+# ---- LLM-as-a-judge scoring -------------------------------------------------
+
+JUDGE_TIMEOUT = 600
+
+
+def scorers_dir():
+    return FACTORY / "scorers"
+
+
+def run_judge(prompt, model, session_dir):
+    """One headless `kimchi -p` judge call, following the bin/spawn pattern.
+
+    The judge session lives under the job's `sessions/judge/` directory so its
+    token costs stay visible to cost accounting; the digest builder excludes
+    that subtree so re-scoring never grades the judge's own output.
+    """
+    session_dir.mkdir(parents=True, exist_ok=True)
+    command = ["kimchi", "-p", prompt, "--model", model,
+               "--session-dir", str(session_dir), "--approve"]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True,
+                                check=False, timeout=JUDGE_TIMEOUT)
+    except subprocess.TimeoutExpired as e:
+        raise ExecutionError(f"kimchi judge call timed out after {JUDGE_TIMEOUT}s") from e
+    except OSError as e:
+        raise ExecutionError(f"kimchi judge call couldn't run: {e}") from e
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        raise ExecutionError(f"kimchi judge call failed ({result.returncode}): {detail}")
+    return result.stdout
+
+
+def write_scores(path, document):
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(document, indent=2) + "\n")
+    tmp.replace(path)
+
+
+def score_job(job, rubrics, policy, forced):
+    """Score one finished job; returns the scores document, or None when skipped."""
+    root = job_dir(job["id"]) / "sessions"
+    paths = scoring.eligible_transcripts(root) if root.is_dir() else []
+    digest = scoring.build_digest(paths, policy["max_prompt_chars"]) if paths else ""
+    if not root.is_dir():
+        reason = "no session transcripts to score"
+    elif not paths:
+        reason = "no scoreable transcripts outside sessions/judge/"
+    elif not digest.strip():
+        reason = "transcripts contain no readable content"
+    else:
+        reason = None
+    if reason:
+        if forced:
+            die(f"job {job['id']}: {reason}")
+        print(f"job: warning: skipping {job['id']}: {reason}", file=sys.stderr)
+        return None
+    entries = {}
+    for rubric in rubrics:
+        if not forced and not scoring.sampled_in(rubric["name"], job["id"], rubric["sampling_rate"]):
+            print(f"job: warning: {job['id']} not sampled in for {rubric['name']} "
+                  f"(sampling_rate {rubric['sampling_rate']})", file=sys.stderr)
+            continue
+        prompt = scoring.judge_prompt(rubric, digest)
+        reply = run_judge(prompt, policy["judge_model"], root / scoring.JUDGE_SESSION_DIR)
+        try:
+            parsed = scoring.parse_judge_reply(reply, rubric_name=rubric["name"])
+        except scoring.ScoringError as e:
+            die(f"job {job['id']}: rubric {rubric['name']}: {e}")
+        entries[rubric["name"]] = scoring.score_entry(
+            rubric, parsed, policy["judge_model"], now(),
+            policy["max_quotes"], policy["max_quote_chars"])
+    if not entries:
+        return None
+    document = scoring.build_scores_document(job, entries, now())
+    write_scores(job_dir(job["id"]) / "scores.json", document)
+    return document
+
+
+def cmd_score(args):
+    """Score finished jobs' transcripts: explicitly named jobs always score."""
+    policy = scoring.load_policy(scorers_dir())
+    rubrics = scoring.load_rubrics(scorers_dir())
+    forced = bool(args)
+    jobs = [resolve(a) for a in args] if forced else all_jobs()
+    scored = 0
+    for job in jobs:
+        if job["stage"] not in TERMINAL:
+            message = f"stage '{job['stage']}' is not finished; only finished jobs can be scored"
+            if forced:
+                die(f"job {job['id']}: {message}")
+            print(f"job: warning: skipping {job['id']}: {message}", file=sys.stderr)
+            continue
+        document = score_job(job, rubrics, policy, forced)
+        if document is None:
+            continue
+        scored += 1
+        marks = ", ".join(f"{name}:{entry['score']:.2f}{'!' if not entry['passed'] else ''}"
+                          for name, entry in document["scores"].items())
+        verdict = "fail" if any(not entry["passed"] for entry in document["scores"].values()) else "pass"
+        print(f"{job['id']}: {verdict} ({marks}) -> scores.json")
+    if not forced and not scored:
+        print("job: no finished jobs were scored this run")
+
+
+def scores_cell(job_id):
+    """Per-rubric `name:score` marks for the summary table, `-` when unscored."""
+    try:
+        document = json.loads((job_dir(job_id) / "scores.json").read_text())
+    except (OSError, ValueError):
+        return "-"
+    entries = document.get("scores") if isinstance(document, dict) else None
+    if not isinstance(entries, dict):
+        return "-"
+    cells = []
+    for name, entry in entries.items():
+        if not isinstance(entry, dict):
+            continue
+        value = entry.get("score")
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            continue
+        cells.append(f"{name}:{value:.2f}" + ("!" if entry.get("passed") is False else ""))
+    return ",".join(cells) if cells else "-"
+
+
 def cmd_summary(args):
     jobs = [resolve(a) for a in args] if args else all_jobs()
     rows = [("job", "issue", "stage", "round", "pr", "cost", "time", "build",
-             "size", "execution", "fallback")]
+             "size", "execution", "fallback", "scores")]
     for j in jobs:
         sync(j)  # for display only; the orchestrator owns the saved state
         execution = j.get("execution") or {}
@@ -2114,7 +2242,8 @@ def cmd_summary(args):
         route = f"{requested}→{actual}" if requested and actual else "-"
         rows.append((j["id"], f"#{j['issue']}", j["stage"], str(j["round"]),
                      f"#{j['pr']}" if j["pr"] else "-", f"${j['cost_usd']:.2f}", elapsed(j),
-                     build_duration(j), size, route, execution.get("fallback_reason") or "-"))
+                     build_duration(j), size, route, execution.get("fallback_reason") or "-",
+                     scores_cell(j["id"])))
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     for r in rows:
         print("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
@@ -2177,6 +2306,8 @@ def main(argv):
             save(job)
             reviews = " ".join(f"{k}:{v}" for k, v in job["reviews"].items())
             print(f"{job['id']}: {job['stage']} round {job['round']} gate {job['gate'] or '-'} {reviews}".rstrip())
+        elif cmd == "score":
+            cmd_score(args)
         elif cmd == "summary":
             cmd_summary(args)
         else:
