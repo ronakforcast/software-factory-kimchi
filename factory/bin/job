@@ -583,18 +583,14 @@ def teleport_config(path=None):
     return {"long_build_minutes": minutes, "workspace": ref}
 
 
-def timestamp(value):
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
-
-
 def update_build_timing(job, at=None):
     """Derive build duration without changing older jobs that have no timing."""
     if not job.get("build_started"):
         job["build_elapsed_seconds"] = None
         job["long_build"] = False
         return
-    end = timestamp(job["build_ended"]) if job.get("build_ended") else (at or datetime.now(timezone.utc))
-    seconds = max(0, int((end - timestamp(job["build_started"])).total_seconds()))
+    end = parse_timestamp(job["build_ended"]) if job.get("build_ended") else (at or datetime.now(timezone.utc))
+    seconds = max(0, int((end - parse_timestamp(job["build_started"])).total_seconds()))
     job["build_elapsed_seconds"] = seconds
     job["long_build"] = seconds >= teleport_config()["long_build_minutes"] * 60
 
