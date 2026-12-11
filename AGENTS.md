@@ -43,6 +43,35 @@ The evals are intentionally not part of `factory/checks.sh`: `checks.sh` and
 is a human-approved follow-up. See `evals/README.md` for the case inventory
 and the failure taxonomy.
 
+### Product (`python3 -m product`)
+
+`product/` is the localhost control plane (`server.py`, `db.py`, `api.py`,
+`static/`) plus native run execution:
+
+- `product/kimchi.py` invokes headless Kimchi exactly as contracted
+  (`kimchi -p <task> --model <model> --session-dir <dir> --append-system-prompt
+  <repo>/.kimchi/agents/<agent>.md --approve`, cwd at the run worktree,
+  `KIMCHI_PERMISSIONS=auto`), resolves models via `factory/bin/route model
+  <agent>`, and extracts cost/tokens from session JSONL with the same usage
+  fields as `factory/bin/job`.
+- `product/engine.py` picks up queued runs with a daemon watcher thread and
+  executes each in its own daemon worker: stages run in order (agent,
+  deterministic, human) with an event per transition, artifacts persisted per
+  stage, approvals blocking via `db.decide_approval`, subprocesses terminated
+  on `db.cancel_run`, and `cost_usd`/`tokens_total` recorded on the run row.
+  The server starts the engine on launch (`ProductServer.start_engine`) and
+  stops it on close.
+- Run runtime data lives in gitignored `product/.runs/<run-id>/` with
+  `sessions/`, `artifacts/`, and a git worktree in `worktree/` on branch
+  `kimchi-factory/<run-id>` created from the project's `repo_path`;
+  `product/factory.db` is the gitignored SQLite database.
+- Offline tests (mocked subprocesses, temp git repos, sample JSONL fixtures;
+  no network, no real `kimchi` binary):
+
+```bash
+python3 -m unittest discover -s product/tests -v
+```
+
 ## Software Factory
 
 `/factory run` builds every open GitHub issue labeled `factory` through
