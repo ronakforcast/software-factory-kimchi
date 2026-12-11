@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Map intake's risk and surfaces to the job's agent set.
+"""Resolve pipeline models and map intake's risk and surfaces to reviewers.
 
-Usage: route <job-id>
+Usage: route <job-id> | route model <agent>
 
-Reads `risk` and `surfaces` from intake.md (through job.json), looks them up in
-config.json's `routing` and `surface_reviewers` tables, and records the result
-in job.json with `job agents`. Prints the agent set.
+Pipeline models come from models.json. Reviewer selection and baseline models
+come from config.json's `routing` and `surface_reviewers` tables, with optional
+models.json overrides, and are recorded in job.json with `job agents`.
 """
 
 import json
@@ -15,6 +15,8 @@ from pathlib import Path
 
 FACTORY = Path(__file__).resolve().parents[1]
 CONFIG = json.loads((FACTORY / "config.json").read_text())
+MODELS = json.loads((FACTORY / "models.json").read_text())
+PIPELINE_AGENTS = ("intake", "spec-writer", "builder", "approver")
 
 
 def die(msg):
@@ -22,9 +24,43 @@ def die(msg):
     sys.exit(1)
 
 
+def pipeline_model(agent, policy=None):
+    policy = MODELS if policy is None else policy
+    if agent not in PIPELINE_AGENTS:
+        raise ValueError(f"unknown pipeline agent {agent!r}")
+    return policy["overrides"].get(agent, policy["default"])
+
+
+def reviewer_models(intake, config=None, policy=None):
+    config = CONFIG if config is None else config
+    policy = MODELS if policy is None else policy
+    risk = config["routing"].get(intake["risk"])
+    if risk is None:
+        raise ValueError(
+            f"risk {intake['risk']!r} isn't in config.json routing ({', '.join(config['routing'])})")
+    reviewers = dict(risk)
+    for surface in intake["surfaces"]:
+        extra = config["surface_reviewers"].get(surface)
+        if extra is None:
+            raise ValueError(
+                f"surface {surface!r} isn't in config.json surface_reviewers ({', '.join(config['surface_reviewers'])})")
+        reviewers.update(extra)
+    for name in reviewers:
+        agent = f"reviewer-{name}"
+        if agent in policy["overrides"]:
+            reviewers[name] = policy["overrides"][agent]
+    return reviewers
+
+
 def main(argv):
+    if len(argv) == 2 and argv[0] == "model":
+        try:
+            print(pipeline_model(argv[1]))
+        except ValueError as error:
+            die(str(error))
+        return
     if len(argv) != 1:
-        die("usage: route <job-id>")
+        die("usage: route <job-id> | route model <agent>")
     job_id = argv[0]
     job_bin = str(FACTORY / "bin" / "job")
     res = subprocess.run([job_bin, "sync", job_id], capture_output=True, text=True)
@@ -32,14 +68,10 @@ def main(argv):
         die(res.stderr.strip())
     job = json.loads((FACTORY / "jobs" / job_id / "job.json").read_text())
     intake = job["intake"] or die(f"{job_id} has no intake.md")
-    risk = CONFIG["routing"].get(intake["risk"]) or die(
-        f"risk {intake['risk']!r} isn't in config.json routing ({', '.join(CONFIG['routing'])})")
-    reviewers = dict(risk)
-    for surface in intake["surfaces"]:
-        extra = CONFIG["surface_reviewers"].get(surface)
-        if extra is None:
-            die(f"surface {surface!r} isn't in config.json surface_reviewers ({', '.join(CONFIG['surface_reviewers'])})")
-        reviewers.update(extra)
+    try:
+        reviewers = reviewer_models(intake)
+    except ValueError as error:
+        die(str(error))
     agents = {"reviewers": reviewers}
     res = subprocess.run([job_bin, "agents", job_id, json.dumps(agents)], capture_output=True, text=True)
     if res.returncode != 0:
