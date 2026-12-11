@@ -76,6 +76,92 @@ hint is not saved or acted on: only intake complexity `high` selects local Ferme
 `job summary` and both dashboard card layouts show size, requested→actual execution, and any
 escaped fallback reason; legacy and disabled jobs use placeholders or omit the board line.
 
+## MCP tool integration
+
+`factory/mcp.json` is a separate, disabled-by-default launch policy because
+`factory/config.json` is protected. The committed default is:
+
+```json
+{
+  "enabled": false,
+  "config_path": null
+}
+```
+
+To enable it, point `config_path` at an operator-owned, Kimchi-compatible MCP
+server config. Absolute paths are used as-is; relative paths resolve against the
+main checkout, not an individual job worktree. A missing policy file, or
+`"enabled": false`, leaves the launch argv unchanged and does not read the
+target. An enabled policy requires a non-empty path to a readable JSON file;
+an invalid policy or target fails the launch cleanly before Kimchi starts, and
+launcher errors never print the target contents or environment values.
+
+Both `factory/bin/spawn` and `factory/bin/ferment` append exactly one
+`--mcp-config <resolved-path>` pair to every ordinary agent, Ferment, and
+nonterminal Ferment-resume launch. The selected server config is passed through
+unchanged, and the child inherits the operator environment. Kimchi owns server
+authentication: the factory does not interpolate credentials, provision service
+accounts, or copy server-config contents into the repository or `job.json`.
+
+For example, an operator-owned config can use environment placeholders (no real
+tokens belong in this file or the repository):
+
+```json
+{
+  "mcpServers": {
+    "jira": {
+      "url": "https://mcp.example.internal/jira",
+      "headers": {
+        "Authorization": "Bearer ${JIRA_MCP_TOKEN}"
+      }
+    },
+    "internal-docs": {
+      "command": "npx",
+      "args": ["-y", "@example/internal-docs-mcp"],
+      "env": {
+        "DOCS_API_KEY": "${DOCS_API_KEY}"
+      }
+    }
+  }
+}
+```
+
+During the existing `factory/bin/job sync`, `mcp_usage` in `job.json` records
+attempted MCP calls from the job-controlled `sessions/**/*.jsonl` transcripts
+only. The recorded names identify Kimchi's `mcp` gateway and `mcp__...` direct
+or namespace tools; ordinary `read`/`edit`/`write`/`bash` calls and unprefixed
+adapter-specific names are not classified as MCP. The call record counts whether
+the external operation later succeeds or fails. Each call is attributed to the
+pipeline stage of the sync that first ingests it, and repeated syncs are
+idempotent through per-file offsets plus a bounded set of stable tool-call ID
+hashes. Missing, partial, or malformed transcript data never resets saved
+counts. Collection does not depend on whether MCP is currently enabled.
+
+The public shape is:
+
+```json
+{
+  "total_calls": 3,
+  "by_tool": {
+    "mcp__jira__search": 2,
+    "mcp__slack__post": 1
+  },
+  "by_stage": {
+    "build": 2,
+    "review": 1
+  }
+}
+```
+
+`by_tool` keeps at most 64 recorded names of at most 128 characters and
+aggregates additional distinct names under `__other__` (at most 65 keys).
+`total_calls` and `by_stage` remain exact for overflow calls, and `by_stage`
+uses known pipeline stages plus `unknown`. Tool inputs, tool outputs, result
+text, prompts, credentials, and legacy global transcripts are never stored or
+scanned for this metric. This is usage telemetry only: it does not provide rate
+limiting, success/latency tracking, dashboards, or built-in Jira, Slack, or
+Confluence connectors.
+
 ## Automatic execution retries
 
 Transient GitHub CLI failures are handled separately inside `factory/bin/job`: the
@@ -295,13 +381,16 @@ An override does not change which reviewers run.
   factory-board.yml          # Auto-sync to GitHub Projects
 factory/
   config.json                # Settings
+  mcp.json                   # Default-off optional MCP launch policy
   execution-routing.json     # Default-off job size/execution classifier and local fallback
   retries.json               # Execution retry budgets and backoff
   models.json                # Pipeline auto default and per-agent overrides
   checks.sh                  # Your test/lint/build commands
   workspace.json             # Resources, registry egress, and secret reference
   requirements.txt           # Pinned synchronous WebSocket client
+  tests/test_mcp.py          # Offline MCP usage and transcript tests
   tests/test_workspace.py    # Offline workspace lifecycle/security tests
+  bin/mcp_policy.py          # Shared MCP policy validation and argv
   bin/workspace.py           # Remote API, transport, execution, and cleanup
   bin/job, gate, route       # Pipeline scripts
 ```

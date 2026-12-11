@@ -55,8 +55,10 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/retries.json                    execution retry budgets and initial backoff
 <repo>/factory/budget.json                     optional per-job, daily and weekly cost limits
 <repo>/factory/models.json                     pipeline auto default and per-agent model overrides
+<repo>/factory/mcp.json                        default-off optional MCP launch policy
 <repo>/factory/checks.sh                       the repo's checks; the gate runs it
 <repo>/factory/execution-routing.json           default-off size/execution classifier and local fallback
+<repo>/factory/bin/mcp_policy.py               shared MCP policy validation and literal argv
 <repo>/factory/bin/job                         the only writer of job.json
 <repo>/factory/bin/ferment                     argv-safe high-complexity build launcher
 <repo>/factory/bin/gate                        runs checks.sh in a worktree → round-N/checks.md
@@ -78,6 +80,64 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 Read `job.json` with `cat` when you need a field. Read agents' files only by
 their first line (`head -1`); the agents put the detail there for the next
 agent and for the human, not for you. Your context has to last the whole run.
+
+## MCP launch policy and usage
+
+`factory/mcp.json` is separate from protected `factory/config.json` and ships
+as `{"enabled": false, "config_path": null}`. A missing policy or
+`"enabled": false` leaves ordinary and Ferment argv unchanged and does not read
+the target. When enabled, `config_path` must be a non-empty string naming a
+readable JSON file; absolute paths are used as-is, and relative paths resolve
+against the main checkout, not the job worktree. An invalid policy or target
+fails the launch before Kimchi starts, without printing server-config contents
+or environment values.
+
+`factory/bin/spawn` and `factory/bin/ferment` append exactly one
+`--mcp-config <resolved-path>` pair for every valid enabled launch, including
+nonterminal Ferment resumes. The operator-owned server config is passed to
+Kimchi unchanged and the child inherits the operator environment. Kimchi owns
+server authentication; the factory never interpolates credentials, provisions
+accounts, or copies server config into the repository or `job.json`. Use
+environment placeholders in operator configs, for example
+`"Authorization": "Bearer ${JIRA_MCP_TOKEN}"` or
+`"env": {"DOCS_API_KEY": "${DOCS_API_KEY}"}}`, never real tokens.
+
+For example, this operator-owned server config uses placeholders only:
+
+```json
+{
+  "mcpServers": {
+    "jira": {
+      "url": "https://mcp.example.internal/jira",
+      "headers": {"Authorization": "Bearer ${JIRA_MCP_TOKEN}"}
+    },
+    "internal-docs": {
+      "command": "npx",
+      "args": ["-y", "@example/internal-docs-mcp"],
+      "env": {"DOCS_API_KEY": "${DOCS_API_KEY}"}
+    }
+  }
+}
+```
+
+`factory/bin/job sync` adds `mcp_usage` to new and legacy jobs from the
+job-controlled `sessions/**/*.jsonl` transcripts only. It recognizes Kimchi's
+recorded `mcp` gateway and `mcp__...` direct/namespace tool-call records;
+ordinary `read`/`edit`/`write`/`bash` calls and unprefixed adapter-specific
+names are not classified. Counts are attempted call records, not results, and
+are independent of the current MCP policy. Each call belongs to the stage of
+the sync that first ingests it; per-file offsets and a bounded stable-call-ID
+hash set make repeated syncs idempotent, and missing, partial, or malformed
+transcripts never reset saved counts.
+
+The `mcp_usage` shape is `total_calls`, `by_tool`, and `by_stage`. `by_tool`
+keeps at most 64 names of at most 128 characters and aggregates additional
+distinct names under `__other__` (at most 65 keys). `total_calls` and
+`by_stage` remain exact for overflow calls, and `by_stage` uses known pipeline
+stages plus `unknown`. Never store tool inputs, outputs, result text, prompts,
+or credentials, and never scan legacy global transcripts for this metric. This
+is usage telemetry only: no rate limiting, success/latency metrics, dashboards,
+or built-in Jira/Slack/Confluence connectors.
 
 ## Cost budgets
 
@@ -137,9 +197,11 @@ the prompt as literal argv to `kimchi -p`, uses the job's absolute
 `--session-dir <repo>/factory/jobs/<job-id>/sessions`, sets
 `KIMCHI_PERMISSIONS=auto`, and syncs the job after the session exits. It runs
 in the job worktree by default; pass `--cwd <repo>` for intake. The Ferment
-launcher supplies the same session option itself. Create the sessions
-directory first when resuming a pre-sessions job. Never ask agents to write
-progress files.
+launcher supplies the same session option itself. When the separate
+`factory/mcp.json` policy is enabled, both launchers also append exactly one
+`--mcp-config <resolved-path>` pair; a missing or disabled policy adds nothing.
+Create the sessions directory first when resuming a pre-sessions job. Never ask
+agents to write progress files.
 
 For every new intake, spec-writer, builder and approver launch, run
 `factory/bin/route model <agent>` and pass its output as `--model`. This
@@ -196,7 +258,9 @@ that string keeps legacy global-transcript cost matching compatible. New control
 sessions establish job ownership by their directory instead. `factory/bin/job sync`
 saves both `cost_usd` and integer `tokens_total` from the same deduplicated
 transcript usage records; tokens from unpriced models still count toward
-`tokens_total` even though they add no cost.
+`tokens_total` even though they add no cost. The same sync derives `mcp_usage`
+(attempted MCP calls by recorded tool and first-ingested stage) from controlled
+session transcripts only, without storing tool inputs, outputs, or credentials.
 
 Agents that open pages get ports. With `n` the job number (`004` → 4), the
 builder gets `5100 + 10n`, `reviewer-ux` `5101 + 10n` and `reviewer-ui`

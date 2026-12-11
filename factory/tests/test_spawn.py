@@ -1,6 +1,9 @@
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -40,6 +43,30 @@ class SpawnTest(unittest.TestCase):
             self.assertEqual(command[command.index("--append-system-prompt") + 1],
                              "intake contract\n")
             self.assertIn("--approve", command)
+
+    def write_policy(self, repo, policy=None, raw=None):
+        path = repo / "factory" / "mcp.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(raw if raw is not None else json.dumps(policy))
+        return path
+
+    def write_config(self, repo, relative="mcp-servers.json", content=None):
+        path = repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content if content is not None else '{"mcpServers": {}}')
+        return path
+
+    def launch(self, repo, task="hello"):
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append((command, kwargs))
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(spawn, "route_model", return_value="kimchi-dev/kimi-k2.6"):
+            rc = spawn.main(["intake", "001-test"], repo=repo, task=task)
+        return rc, calls
 
     def test_main_rejects_unknown_job(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -96,6 +123,89 @@ class SpawnTest(unittest.TestCase):
             with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
                  mock.patch.object(spawn, "route_model", return_value="m"):
                 self.assertEqual(spawn.main(["intake", "001-test"], repo=repo, task="x"), 3)
+
+    def test_enabled_policy_adds_one_resolved_mcp_config(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self.make_repo(temp)
+            config = self.write_config(repo, "config/mcp.json")
+            self.write_policy(repo, {"enabled": True, "config_path": "config/mcp.json"})
+            command, _ = spawn.build_command(
+                "intake", "001-test", "m", "do the work", repo, repo
+            )
+            self.assertEqual(command.count("--mcp-config"), 1)
+            self.assertEqual(command[command.index("--mcp-config") + 1],
+                             str(config.resolve()))
+
+    def test_missing_or_disabled_policy_omits_flag_even_with_bad_target(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self.make_repo(temp)
+            self.write_policy(repo, {"enabled": False, "config_path": "missing.json"})
+            rc, calls = self.launch(repo)
+            self.assertEqual(rc, 0)
+            self.assertNotIn("--mcp-config", calls[0][0])
+
+    def test_enabled_launch_inherits_environment_without_leaking_config(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self.make_repo(temp)
+            marker = "credential-value-9d2f"
+            placeholder = "${MCP_CREDENTIAL_MARKER}"
+            self.write_config(repo, content=json.dumps({
+                "mcpServers": {"jira": {"headers": {
+                    "Authorization": f"Bearer {placeholder}"}}}
+            }))
+            self.write_policy(repo, {"enabled": True, "config_path": "mcp-servers.json"})
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, {"MCP_CREDENTIAL_MARKER": marker}), \
+                 contextlib.redirect_stderr(stderr):
+                rc, calls = self.launch(repo)
+            self.assertEqual(rc, 0)
+            command, kwargs = calls[0]
+            self.assertEqual(command.count("--mcp-config"), 1)
+            self.assertEqual(kwargs["env"]["MCP_CREDENTIAL_MARKER"], marker)
+            self.assertNotIn(marker, (repo / "factory/jobs/001-test/job.json").read_text())
+            self.assertNotIn(marker, stderr.getvalue())
+            self.assertNotIn(placeholder, stderr.getvalue())
+
+    def test_invalid_enabled_policies_fail_before_kimchi(self):
+        cases = [
+            ("missing config_path", {"enabled": True}, None),
+            ("non-string config_path", {"enabled": True, "config_path": 7}, None),
+            ("empty config_path", {"enabled": True, "config_path": "  "}, None),
+            ("missing target", {"enabled": True, "config_path": "absent.json"}, None),
+            ("directory target", {"enabled": True, "config_path": "config-dir"}, "dir"),
+            ("malformed target", {"enabled": True, "config_path": "bad.json"}, "bad"),
+        ]
+        for label, policy, target in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as temp:
+                repo = self.make_repo(temp)
+                if target == "dir":
+                    (repo / "config-dir").mkdir()
+                elif target == "bad":
+                    self.write_config(repo, "bad.json",
+                                      '{"token": "credential-value-9d2f", broken}')
+                self.write_policy(repo, policy)
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    rc, calls = self.launch(repo)
+                self.assertEqual(rc, 2)
+                self.assertEqual(calls, [])
+                self.assertNotIn("credential-value-9d2f", stderr.getvalue())
+                self.assertNotIn("mcpServers", stderr.getvalue())
+
+    def test_unreadable_target_fails_before_kimchi(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can read mode-000 files")
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self.make_repo(temp)
+            config = self.write_config(repo)
+            config.chmod(0)
+            try:
+                self.write_policy(repo, {"enabled": True, "config_path": "mcp-servers.json"})
+                rc, calls = self.launch(repo)
+            finally:
+                config.chmod(0o600)
+            self.assertEqual(rc, 2)
+            self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ Usage:
 """
 
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -75,6 +76,11 @@ RETRY_STAGES = {"intake", "spec", "build", "gate", "review", "approve", "merging
 # whether the factory merged it or a person did mid-round.
 WAITING = {"needs-info", "needs-human"}
 CONCURRENCY = CONFIG["concurrency"]
+MCP_TOOL_LIMIT = 64
+MCP_TOOL_NAME_LIMIT = 128
+MCP_OTHER_TOOL = "__other__"
+MCP_SEEN_LIMIT = 4096
+MCP_KNOWN_STAGES = set(TRANSITIONS) | TERMINAL | WAITING
 
 
 class Refused(Exception):
@@ -419,6 +425,171 @@ def transcript_entries(path):
             continue
         if isinstance(entry, dict):
             yield number, entry
+
+
+def empty_mcp_usage():
+    return {"total_calls": 0, "by_tool": {}, "by_stage": {}}
+
+
+def normalize_mcp_usage(job):
+    """Return the job's public MCP usage, adding it to legacy jobs."""
+    usage = job.get("mcp_usage")
+    if not isinstance(usage, dict):
+        usage = empty_mcp_usage()
+        job["mcp_usage"] = usage
+    total = usage.get("total_calls")
+    usage["total_calls"] = total if isinstance(total, int) and not isinstance(total, bool) \
+        and total >= 0 else 0
+    for key in ("by_tool", "by_stage"):
+        raw = usage.get(key)
+        clean = {}
+        if isinstance(raw, dict):
+            for name, count in raw.items():
+                if (isinstance(name, str)
+                        and isinstance(count, int) and not isinstance(count, bool)
+                        and count >= 0):
+                    clean[name] = count
+        usage[key] = clean
+    return usage
+
+
+def mcp_usage_state(job):
+    """Private bounded ingestion state; tool inputs/outputs never belong here."""
+    state = job.get("mcp_usage_state")
+    if not isinstance(state, dict):
+        state = {}
+        job["mcp_usage_state"] = state
+    if not isinstance(state.get("files"), dict):
+        state["files"] = {}
+    if not isinstance(state.get("seen"), dict):
+        state["seen"] = {}
+    return state
+
+
+def mcp_tool_calls(entry):
+    """Return (recorded tool name, stable call id) pairs for MCP calls.
+
+    Kimchi records the gateway as `mcp` and direct/namespace tools as
+    `mcp__<server>__<tool>` or `mcp__<server>`. Ordinary tools and unprefixed
+    MCP adapter names are not classifiable from the transcript alone.
+    """
+    if not isinstance(entry, dict):
+        return []
+    blocks = []
+    entry_type = entry.get("type")
+    if entry_type in {"tool_use", "toolCall", "agent.mcp_tool_use"}:
+        blocks.append(entry)
+    else:
+        message = entry.get("message")
+        if not isinstance(message, dict):
+            return []
+        is_assistant = entry_type == "assistant" or (
+            entry_type == "message" and message.get("role") == "assistant")
+        content = message.get("content")
+        if is_assistant and isinstance(content, list):
+            blocks.extend(content)
+    calls = []
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        block_type = block.get("type")
+        if block_type == "agent.mcp_tool_use":
+            name = block.get("toolName") or block.get("name")
+        elif block_type in {"tool_use", "toolCall"}:
+            name = block.get("name")
+        else:
+            continue
+        if not isinstance(name, str) or not (name == "mcp" or name.startswith("mcp__")):
+            continue
+        call_id = None
+        for key in ("id", "tool_call_id", "toolCallId", "tool_use_id"):
+            value = block.get(key)
+            if isinstance(value, str) and value:
+                call_id = value
+                break
+        calls.append((name, call_id))
+    return calls
+
+
+def complete_transcript_lines(path):
+    """Return complete lines only; an unterminated trailing line stays pending."""
+    try:
+        text = path.read_text()
+    except (OSError, UnicodeError) as e:
+        print(f"job: warning: couldn't read transcript {path}: {e}", file=sys.stderr)
+        return None
+    lines = text.splitlines()
+    if text and not text.endswith(("\n", "\r")):
+        lines = lines[:-1]
+    return lines
+
+
+def remember_mcp_call(seen, digest):
+    # A bounded ring of stable-id hashes keeps repeated syncs idempotent
+    # without persisting an unbounded set of transcript identifiers.
+    if len(seen) >= MCP_SEEN_LIMIT:
+        oldest = next(iter(seen), None)
+        if oldest is not None:
+            seen.pop(oldest, None)
+    seen[digest] = 1
+
+
+def record_mcp_call(usage, name, stage):
+    name = name[:MCP_TOOL_NAME_LIMIT]
+    by_tool = usage["by_tool"]
+    if name not in by_tool:
+        retained = sum(1 for key in by_tool if key != MCP_OTHER_TOOL)
+        if retained >= MCP_TOOL_LIMIT:
+            name = MCP_OTHER_TOOL
+        else:
+            by_tool[name] = 0
+    by_tool[name] = by_tool.get(name, 0) + 1
+    usage["by_stage"][stage] = usage["by_stage"].get(stage, 0) + 1
+    usage["total_calls"] += 1
+
+
+def sync_mcp_usage(job):
+    """Best-effort attempted-MCP-call counts from controlled transcripts only."""
+    usage = normalize_mcp_usage(job)
+    state = mcp_usage_state(job)
+    files = state["files"]
+    seen = state["seen"]
+    stage = job.get("stage")
+    if stage not in MCP_KNOWN_STAGES:
+        stage = "unknown"
+    root = job_dir(job["id"]) / "sessions"
+    for path in session_files(job):
+        try:
+            key = str(path.relative_to(root))
+        except ValueError:
+            key = str(path)
+        record = files.get(key)
+        consumed = record.get("lines") if isinstance(record, dict) else 0
+        if (not isinstance(consumed, int) or isinstance(consumed, bool)
+                or consumed < 0):
+            consumed = 0
+        lines = complete_transcript_lines(path)
+        if lines is None:
+            continue
+        if len(lines) < consumed:
+            # Truncated or damaged after ingestion: keep the saved counts.
+            continue
+        for line in lines[consumed:]:
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            for name, call_id in mcp_tool_calls(entry):
+                if call_id is not None:
+                    digest = hashlib.sha256(call_id.encode("utf-8")).hexdigest()[:32]
+                    if digest in seen:
+                        continue
+                    remember_mcp_call(seen, digest)
+                record_mcp_call(usage, name, stage)
+        files[key] = {"lines": len(lines)}
+    return usage
 
 
 def tool_activity(job, entry):
@@ -942,6 +1113,7 @@ def sync(job):
     if build_mode(job) == "ferment":
         sync_ferment(job)
     job["cost_usd"], job["tokens_total"] = transcript_usage(job)
+    sync_mcp_usage(job)
     job["progress"] = derive_progress(job)
     update_build_timing(job)
     return job
@@ -1496,6 +1668,7 @@ def cmd_create(number):
         "retries": [], "retry_active": {},
         "cost_usd": 0.0, "tokens_total": 0, "started": now(), "ended": None,
         "progress": {"activity": None, "updated": now()},
+        "mcp_usage": empty_mcp_usage(),
     }
     JOBS.joinpath(job_id, "sessions").mkdir()
     write_issue_md(job)
