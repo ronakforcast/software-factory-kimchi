@@ -170,6 +170,20 @@ or interruption, so completed and waiting jobs need no manually orphaned process
 This independent heartbeat does not change the rule that the orchestrator itself
 does not poll agents.
 
+For long builds, keep the normal watcher running. `factory/teleport.json`
+controls the 30-minute default threshold and optional workspace reference.
+The watcher offers exactly one user-run command: `/teleport --fast --git-repo <origin> --branch <branch> [--workspace <ref>] factory-<job-id>`.
+Never invoke that slash command or claim the builder subagent migrated. Tell the
+user to approve Kimchi's consented push/pull workflow after cloud work. Prerequisites
+are checked with `factory/bin/teleport check`; `factory/bin/teleport poll <job-id>`
+performs one manual pass. Watch polling requires `KIMCHI_API_KEY` and `KIMCHI_ORG_ID`,
+uses exact named sessions, and records offered/active/done only through `job`.
+A finished session resumes at the gate only after new origin commits fast-forward
+a clean worktree; empty or unsafe results go to `needs-human`, while API failures
+remain retryable. The user's persistent Teleport workspace is not the disposable
+`factory-ci` gate workspace and is never managed by the factory. Dashboard cloud
+badges do not add stages or Project columns.
+
 Every prompt starts with the job's header, built from `job.json`:
 
 ```

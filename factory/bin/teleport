@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Check Teleport prerequisites or run one factory job monitoring pass.
+
+The user runs /teleport in Kimchi TUI. This helper never runs that command.
+"""
+
+import argparse
+import platform
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+MINIMUM_VERSION = (0, 1, 52)
+JOB = Path(__file__).resolve().with_name("job")
+
+
+def check():
+    system = platform.system()
+    if system not in {"Darwin", "Linux"}:
+        print(f"teleport: {system or 'unknown platform'} is unsupported; use macOS or Linux", file=sys.stderr)
+        return 1
+    if not shutil.which("rsync"):
+        print("teleport: rsync is missing; install rsync and ensure it is on PATH", file=sys.stderr)
+        return 1
+    try:
+        result = subprocess.run(["kimchi", "--version"], capture_output=True, text=True,
+                                timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"teleport: could not run `kimchi --version`: {exc}; install Kimchi TUI 0.1.52 or newer",
+              file=sys.stderr)
+        return 1
+    output = (result.stdout or result.stderr).strip()
+    match = re.search(r"(?<!\d)(\d+)\.(\d+)\.(\d+)(?!\d)", output) if result.returncode == 0 else None
+    if not match:
+        print("teleport: could not parse a working Kimchi TUI version; install Kimchi TUI 0.1.52 or newer",
+              file=sys.stderr)
+        return 1
+    version = tuple(map(int, match.groups()))
+    if version < MINIMUM_VERSION:
+        found = ".".join(map(str, version))
+        print(f"teleport: Kimchi TUI {found} is too old; upgrade to 0.1.52 or newer", file=sys.stderr)
+        return 1
+    print(f"teleport: prerequisites OK ({system}, rsync, Kimchi TUI {'.'.join(map(str, version))})")
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("check", help="verify platform, rsync, and Kimchi TUI >= 0.1.52")
+    poll = commands.add_parser("poll", help="perform one monitoring pass through factory/bin/job")
+    poll.add_argument("job_id", help="factory job id")
+    args = parser.parse_args(argv)
+    if args.command == "check":
+        return check()
+    result = subprocess.run([str(JOB), "teleport", args.job_id, "poll"], check=False)
+    return result.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

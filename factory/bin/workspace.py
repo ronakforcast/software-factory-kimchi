@@ -205,6 +205,27 @@ class ApiClient:
     def org_path(self, suffix):
         return f"/organizations/{urllib.parse.quote(self.org_id, safe='')}/{suffix}"
 
+    def list_sessions(self):
+        """Return every Remote Workspace session, following API pagination."""
+        sessions = []
+        cursor = None
+        seen = set()
+        path = self.org_path("workspaces/-/sessions")
+        while True:
+            query = {"page.cursor": cursor} if cursor else None
+            response = self.request("GET", path, query=query)
+            items = response.get("items")
+            if not isinstance(items, list):
+                raise WorkspaceError("Kimchi session list returned a malformed response")
+            sessions.extend(items)
+            cursor = response.get("nextPageCursor")
+            if not cursor:
+                break
+            if not isinstance(cursor, str) or cursor in seen:
+                raise WorkspaceError("Kimchi session list returned an invalid page cursor")
+            seen.add(cursor)
+        return sessions
+
     def reconcile_template(self, config):
         desired = {
             "name": config["name"],
