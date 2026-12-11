@@ -1,21 +1,21 @@
 import { api } from "/js/api.js";
+import { createBoard, createProjectForm } from "/js/board.js";
 
 const projectsList = document.querySelector("#projects");
 const projectsStatus = document.querySelector("#project-status");
+const projectFormHost = document.querySelector("#project-form");
 const tabs = [...document.querySelectorAll('[role="tab"]')];
 const panel = document.querySelector("#view-panel");
 const view = document.querySelector("#view");
 const viewTitle = document.querySelector("#view-title");
 const viewDescription = document.querySelector("#view-description");
 
+const board = createBoard(view);
+
 const views = {
   board: {
     label: "Board",
     description: "Work requests",
-    list: api.listRequests,
-    empty: ["No requests yet", "Create a request through the API to see it on the board.",
-      (id) => `POST /api/projects/${id}/requests`],
-    row: (item) => [item.title, `Request #${item.id}`],
   },
   workflows: {
     label: "Workflows",
@@ -67,6 +67,18 @@ function message(title, detail, { endpoint, retry } = {}) {
   view.replaceChildren(box);
 }
 
+function renderNoProjects() {
+  const box = element("div", "", "message");
+  const text = element("div", "");
+  text.setAttribute("role", "status");
+  text.append(
+    element("h2", "No projects yet"),
+    element("p", "Add a local repository below to start planning work on the board."),
+  );
+  box.append(text, createProjectForm((project) => loadProjects(project.id)));
+  view.replaceChildren(box);
+}
+
 function renderProjects(projects) {
   projectsList.replaceChildren(...projects.map((project) => {
     const item = element("li", "");
@@ -92,17 +104,25 @@ async function renderView() {
   const projectLabel = selectedProject ? ` for ${selectedProject.name}` : " for the selected project";
   viewDescription.textContent = `${config.description}${projectLabel}.`;
   if (projectState === "loading") {
+    board.stop();
     message("Loading projects…", "Reading project registrations from the local database.");
     return;
   }
   if (projectState === "error") {
+    board.stop();
     message("Couldn’t load projects", projectError.message, { retry: loadProjects });
     return;
   }
   if (!selectedProject) {
-    message("No projects yet", "Register a local repository through the API to get started.", { endpoint: "POST /api/projects" });
+    board.stop();
+    renderNoProjects();
     return;
   }
+  if (activeView === "board") {
+    await board.render(selectedProject);
+    return;
+  }
+  board.stop();
 
   message(`Loading ${config.label.toLowerCase()}…`, "Reading the selected project.");
   try {
@@ -128,14 +148,14 @@ async function renderView() {
   }
 }
 
-async function loadProjects() {
+async function loadProjects(selectId) {
   projectState = "loading";
   projectsStatus.hidden = false;
   projectsStatus.textContent = "Loading projects…";
   renderView();
   try {
     const projects = await api.listProjects();
-    selectedProject = projects[0] ?? null;
+    selectedProject = projects.find((project) => project.id === selectId) ?? projects[0] ?? null;
     projectState = "ready";
     projectsStatus.textContent = "No projects registered";
     projectsStatus.hidden = projects.length > 0;
@@ -174,5 +194,7 @@ for (const [index, tab] of tabs.entries()) {
     selectTab(tabs[next]);
   });
 }
+
+projectFormHost.replaceChildren(createProjectForm((project) => loadProjects(project.id)));
 
 loadProjects();
