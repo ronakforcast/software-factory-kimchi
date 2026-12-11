@@ -10,8 +10,10 @@ Usage:
   job queue                      what /factory run should do with each labeled issue
   job create <issue>             new job for an open `factory` issue; prints the job id
   job advance <job> <stage>      move a job to <stage>, or refuse
-  job retry <job> <stage> [--target <name>] <error>
-                                 retry an execution failure, waiting before RETRY
+  job verify <job> <stage> [--target <name>]
+                                 verify current review/approval artifacts (read-only)
+  job retry <job> <stage> [--target <name>] [--artifact] <error>
+                                 retry an execution/artifact failure, waiting before RETRY
   job merge <job>                APPROVE → sync with the base branch, gate, merge the PR
   job feedback <job>             needs-human → build, with your feedback (stdin) as feedback-<k>.md
   job reject <job>               needs-info or needs-human → rejected, with your reason (stdin) as rejection.md
@@ -72,6 +74,10 @@ TRANSITIONS = {
 }
 TERMINAL = {"merged", "rejected"}
 RETRY_STAGES = {"intake", "spec", "build", "gate", "review", "approve", "merging"}
+ARTIFACT_STAGES = {"review", "approve"}
+ARTIFACT_RETRY_LIMIT = 1
+REVIEW_HEADERS = {"VERDICT: PASS": "PASS", "VERDICT: CHANGES": "CHANGES"}
+APPROVAL_HEADERS = ("APPROVE", "ESCALATE")
 # Any unfinished job can move to merged once its PR is merged on GitHub,
 # whether the factory merged it or a person did mid-round.
 WAITING = {"needs-info", "needs-human"}
@@ -256,6 +262,72 @@ def round_dir(job, n=None):
 
 def reviewers(job):
     return list(job["agents"]["reviewers"])
+
+
+def artifact_selection(job, stage, target=None):
+    """Return selected (reviewer, path) pairs without reading or changing state."""
+    require(stage in ARTIFACT_STAGES, "artifact verification supports only review and approve")
+    if stage == "approve":
+        require(target is None, "--target is only valid for review verification")
+        return [(None, job_dir(job["id"]) / "decision.md")]
+    routed = reviewers(job)
+    require(target is None or target in routed, f"unknown reviewer {target}")
+    selected = routed if target is None else [target]
+    return [(r, round_dir(job) / f"review-{r}.md") for r in selected]
+
+
+def validate_artifact(path, allowed):
+    """Return (exact first line, problem); only the first line is contractual."""
+    if not path.exists():
+        return None, "missing"
+    try:
+        line = path.read_text().split("\n", 1)[0]
+    except OSError as e:
+        raise ExecutionError(f"couldn't read artifact {path}: {e}") from e
+    if line not in allowed:
+        expected = " or ".join(repr(value) for value in allowed)
+        return None, f"invalid first line {line!r}; expected {expected}"
+    return line, None
+
+
+def artifact_results(job, stage, target=None):
+    allowed = REVIEW_HEADERS if stage == "review" else APPROVAL_HEADERS
+    return [(r, path, *validate_artifact(path, allowed))
+            for r, path in artifact_selection(job, stage, target)]
+
+
+def require_valid_artifacts(job, stage, target=None):
+    results = artifact_results(job, stage, target)
+    problems = []
+    for _, path, _, problem in results:
+        if problem:
+            relative = path.relative_to(job_dir(job["id"]))
+            problems.append(f"{relative}: {problem}")
+    require(not problems, "\n".join(problems))
+    return results
+
+
+def cmd_verify(job, stage, target=None):
+    """Validate selected current-stage artifacts without mutating the job."""
+    require(stage in ARTIFACT_STAGES, "verify stage must be review or approve")
+    require(job["stage"] == stage,
+            f"{job['id']}: verify stage {stage} doesn't match running stage {job['stage']}")
+    require_valid_artifacts(job, stage, target)
+    where = f" reviewer {target}" if target else ""
+    print(f"VERIFIED: {job['id']} {stage}{where} round {job['round']}")
+
+
+def cmd_verify_args(args):
+    require(len(args) >= 2, "usage: job verify <job> <review|approve> [--target <name>]")
+    job = resolve(args[0])
+    stage = args[1]
+    rest = args[2:]
+    target = None
+    if rest:
+        require(stage == "review" and len(rest) == 2 and rest[0] == "--target",
+                "usage: job verify <job> review [--target <name>] | job verify <job> approve")
+        target = rest[1]
+    cmd_verify(job, stage, target)
 
 
 def build_mode(job):
@@ -1106,10 +1178,9 @@ def sync(job):
         job["gate"] = gate
         if job["agents"] and job["stage"] in {"review", "approve", "merging", "merged", "needs-human"}:
             job["reviews"] = {}
-            for r in reviewers(job):
-                line = first_line(rd / f"review-{r}.md")
-                m = re.fullmatch(r"VERDICT:\s*(PASS|CHANGES)", line or "")
-                job["reviews"][r] = m.group(1) if m else ("pending" if line is None else "invalid")
+            for r, _, line, problem in artifact_results(job, "review"):
+                job["reviews"][r] = REVIEW_HEADERS.get(line) or (
+                    "pending" if problem == "missing" else "invalid")
     if build_mode(job) == "ferment":
         sync_ferment(job)
     job["cost_usd"], job["tokens_total"] = transcript_usage(job)
@@ -1241,11 +1312,8 @@ def pr_state(job):
 
 
 def check_reviews_done(job):
-    rd = round_dir(job)
-    missing = [r for r in reviewers(job) if not (rd / f"review-{r}.md").exists()]
-    require(not missing, f"round {job['round']} is missing reviews from: {', '.join(missing)}")
-    bad = [r for r, v in job["reviews"].items() if v not in {"PASS", "CHANGES"}]
-    require(not bad, f"first line isn't a verdict in review-{bad[0]}.md" if bad else "")
+    results = require_valid_artifacts(job, "review")
+    job["reviews"] = {r: REVIEW_HEADERS[line] for r, _, line, _ in results}
 
 
 def next_round(job):
@@ -1389,7 +1457,7 @@ def advance(job, stage, execution_exhaustion=False, budget_stop=False, teleport_
 
     elif old == "approve":
         want = "APPROVE" if stage == "merging" else "ESCALATE"
-        line = first_line(d / "decision.md")
+        line = require_valid_artifacts(job, "approve")[0][2]
         require(line == want, f"decision.md starts with {line!r}, not {want}")
 
     elif old == "needs-human":
@@ -1444,26 +1512,32 @@ def retry_policy(stage):
     return delay, maximum
 
 
-def retry_count(job, stage, target):
+def retry_count(job, stage, target, artifact=False):
     """Return this stage/round/target's used count, resetting stale active state."""
     active = job.get("retry_active", {})
     if active.get("stage") != stage or active.get("round") != job["round"]:
         active = {"stage": stage, "round": job["round"], "targets": {}}
         job["retry_active"] = active
-    return active.setdefault("targets", {}).get(target or "", 0)
+    counter = "artifact_targets" if artifact else "targets"
+    return active.setdefault(counter, {}).get(target or "", 0)
 
 
-def cmd_retry(job, stage, target, error):
-    """Record an execution failure, then back off or escalate its final failure."""
+def cmd_retry(job, stage, target, error, artifact=False):
+    """Record an execution or artifact failure, then back off or escalate it."""
     require(job["stage"] == stage and stage in RETRY_STAGES,
             f"{job['id']}: retry stage {stage} doesn't match running stage {job['stage']}")
     require(target is None or stage == "review", "--target is only valid for reviewer retries")
+    require(not artifact or stage in ARTIFACT_STAGES,
+            "--artifact is only valid for review and approve retries")
+    require(not artifact or stage != "review" or target is not None,
+            "review artifact retries require --target")
     if target:
         require(job.get("agents") and target in reviewers(job), f"unknown reviewer {target}")
     error = re.sub(r"\s+", " ", error).strip()[:500]
     require(error, "retry requires a concise error")
-    delay, maximum = retry_policy(stage)
-    used = retry_count(job, stage, target)
+    delay, configured_maximum = retry_policy(stage)
+    maximum = ARTIFACT_RETRY_LIMIT if artifact else configured_maximum
+    used = retry_count(job, stage, target, artifact=artifact)
     entry = {
         "stage": stage,
         "round": job["round"],
@@ -1472,16 +1546,20 @@ def cmd_retry(job, stage, target, error):
         "failed_at": now(),
         "max_retries": maximum,
     }
+    if artifact:
+        entry["artifact"] = True
     if used < maximum:
         number = used + 1
         seconds = delay * 2 ** (number - 1)
-        job["retry_active"]["targets"][target or ""] = number
+        counter = "artifact_targets" if artifact else "targets"
+        job["retry_active"][counter][target or ""] = number
         entry.update(outcome="retry", retry=number, delay_seconds=seconds)
         job.setdefault("retries", []).append(entry)
         save(job)
         sleep(seconds)
         where = f" reviewer {target}" if target else ""
-        print(f"RETRY: {job['id']} {stage}{where} {number}/{maximum} after {seconds}s")
+        kind = " artifact" if artifact else ""
+        print(f"RETRY: {job['id']} {stage}{where}{kind} {number}/{maximum} after {seconds}s")
         return
 
     entry["outcome"] = "exhausted"
@@ -1489,23 +1567,38 @@ def cmd_retry(job, stage, target, error):
     # The local reason must survive even if a GitHub notification fails.
     save(job)
     where = f", reviewer {target}" if target else ""
-    escalate(job, f"Execution errors exhausted the {stage} retry budget in round {job['round']}{where}. "
+    if artifact:
+        path = artifact_selection(job, stage, target)[0][1].relative_to(job_dir(job["id"]))
+        allowed = REVIEW_HEADERS if stage == "review" else APPROVAL_HEADERS
+        expected = " or ".join(repr(value) for value in allowed)
+        reason = (f"Artifact verification failed for {path} in the {stage} stage, "
+                  f"round {job['round']}{where}. The required first line is {expected}. "
+                  "The single artifact-recovery attempt also failed."
+                  f"\n\nFinal verification error: {error}")
+    else:
+        reason = (f"Execution errors exhausted the {stage} retry budget in round {job['round']}{where}. "
                   f"The initial execution and {maximum} allowed retries failed.\n\nFinal error: {error}")
+    escalate(job, reason)
     save(advance(job, "needs-human", execution_exhaustion=True))
-    print(f"EXHAUSTED: {job['id']} {stage}{where} after {maximum} retries: {error}")
+    kind = " artifact" if artifact else ""
+    print(f"EXHAUSTED: {job['id']} {stage}{where}{kind} after {maximum} retries: {error}")
 
 
 def cmd_retry_args(args):
-    require(len(args) >= 3, "usage: job retry <job> <stage> [--target <name>] <error>")
+    require(len(args) >= 3,
+            "usage: job retry <job> <stage> [--target <name>] [--artifact] <error>")
     job = resolve(args[0])
     stage = args[1]
     rest = args[2:]
     target = None
+    artifact = False
     if rest[0] == "--target":
         require(len(rest) >= 3, "--target requires a reviewer name and an error")
         target, rest = rest[1], rest[2:]
+    if rest and rest[0] == "--artifact":
+        artifact, rest = True, rest[1:]
     require(rest, "retry requires a concise error")
-    cmd_retry(job, stage, target, " ".join(rest))
+    cmd_retry(job, stage, target, " ".join(rest), artifact=artifact)
 
 
 # ---- Issue dependencies -----------------------------------------------------
@@ -1939,6 +2032,8 @@ def main(argv):
             job = advance(job, args[1])
             save(sync(job))
             print(f"{job['id']}: {job['stage']} (round {job['round']})")
+        elif cmd == "verify" and args:
+            cmd_verify_args(args)
         elif cmd == "retry" and args:
             cmd_retry_args(args)
         elif cmd == "merge" and len(args) == 1:
