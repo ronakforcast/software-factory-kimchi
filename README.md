@@ -388,6 +388,84 @@ operator-managed schedules:
   <key>WorkingDirectory</key><string>/path/to/repo</string>
   <key>StartCalendarInterval</key><dict><key>Hour</key><integer>22</integer></dict>
 </dict>
+## Automatic rollback for factory merges
+
+Two separate workflows keep repository writes away from test execution:
+
+- `.github/workflows/factory-main-checks.yml` (**Factory Main CI**) runs on every
+  push to `main`, checks out the triggering SHA with `contents: read`, and runs
+  `bash factory/checks.sh` unchanged. It receives no rollback secret or write
+  permission.
+- `.github/workflows/factory-rollback.yml` watches completed **Factory Main CI**
+  runs. It handles only a `push` run on `main` whose conclusion is exactly
+  `failure`; the helper independently repeats all filters. Successes,
+  cancellations, timeouts, skipped/neutral runs, other workflows, other events,
+  and other branches are no-ops. The workflow checks out trusted `main`
+  automation and never executes PR code with its write token.
+
+`factory/bin/job merge` uses the configured squash merge and adds exactly one
+`Factory-Merged-PR: <PR>` and one `Factory-Merged-Issue: <issue>` trailer to the
+merge-commit body. These values come from job state. For an eligible failed run,
+`factory/bin/rollback` requires both trailers, validates that the original PR is
+merged with `mergeCommit.oid` equal to the failed run's full `head_sha`, and
+checks its `main` base, `factory/...` head branch, and original issue before any
+rollback write. A merge with neither factory trailer, including a manual merge
+of a factory branch, is ignored. Partial, duplicated, malformed, or mismatched
+attribution instead escalates for human attention.
+
+The default `factory/rollback.json` is:
+
+```json
+{
+  "monitoring_window_minutes": 10
+}
+```
+
+Set any positive finite number to customize the window. Eligibility is measured
+from the original PR's GitHub `mergedAt` timestamp to the failed workflow run's
+`updated_at` completion timestamp. Completion exactly 600 seconds after merge
+is eligible with the default; 601 seconds and negative intervals are ignored.
+Missing, malformed, zero, negative, Boolean, or nonnumeric settings fail closed
+and escalate after attribution; the helper never substitutes another window.
+
+A new rollback fetches current `origin/main` and the exact merge commit, creates
+`factory/revert-<full merge SHA>` from `origin/main`, performs a normal
+`git revert`, pushes only that branch, and opens one non-draft PR against
+current `main`. Its body contains `Reverts #<original PR>`,
+`Original issue: #<issue>` without a closing keyword, the failed run URL, and
+the full SHA. Per-SHA non-cancelling Actions concurrency, deterministic branch
+lookup, and marked GitHub comments make redelivery idempotent. An existing valid
+revert PR is reused to finish missing work; unexpected branch or PR changes are
+never overwritten or force-pushed.
+
+After creating or finding the revert, the helper creates or updates one
+`<!-- factory:rollback:<SHA> -->` comment thread on both the original PR and
+issue. Each comment links the failed main CI run and revert PR. It reopens a
+closed original issue and applies `factory:reverted`, creating that label
+idempotently when needed. Operators may also pre-create it with `gh label create
+factory:reverted --color 0E8A16`.
+
+Attribution, configuration, fetch/checkout, conflict, push, PR-creation, comment,
+or issue-update failures produce best-effort diagnostics on the original targets
+and apply `factory:needs-human` to the issue (or the original PR when its issue
+cannot be resolved). The helper exits nonzero and does not apply
+`factory:reverted` or claim success. A late or unrelated/manual run does not
+escalate. **A human must review and merge the revert PR:** the automation never
+pushes to `main`, merges or auto-merges a revert, or deploys.
+
+For repository setup, enable Actions under **Settings → Actions → General**,
+select **Read and write permissions**, and enable **Allow GitHub Actions to
+create and approve pull requests**. The workflow declarations further restrict
+each built-in `GITHUB_TOKEN`: checks get only `contents: read`; rollback gets
+`contents: write`, `pull-requests: write`, and `issues: write`. No additional
+rollback secret or Actions permission is used, and `PROJECT_TOKEN` is not passed
+to either workflow. Repository rules must also allow the Actions token to push
+`factory/revert-*` branches and create pull requests.
+
+Run the complete offline coverage, including workflow wiring, with:
+
+```bash
+python3 -m unittest discover -s factory/tests -p 'test_rollback.py' -v
 ```
 
 ## Quick Start
@@ -585,7 +663,7 @@ To use this factory in another repo:
    ```bash
    cp -r .kimchi /path/to/your-repo/
    cp -r factory /path/to/your-repo/
-   cp .github/workflows/factory-board.yml /path/to/your-repo/.github/workflows/
+   cp .github/workflows/factory-*.yml /path/to/your-repo/.github/workflows/
    ```
 
 2. **Create labels:**
@@ -594,6 +672,7 @@ To use this factory in another repo:
    gh label create factory --color 5319E7
    gh label create factory:needs-info --color FBCA04
    gh label create factory:needs-human --color D93F0B
+   gh label create factory:reverted --color 0E8A16
    ```
 
 3. **Add PROJECT_TOKEN secret** (see below)
@@ -601,6 +680,9 @@ To use this factory in another repo:
 4. **Edit `factory/checks.sh`** with your repo's test commands, and
    `factory/release-checks.sh` with slow E2E/agentic checks (run by the gate
    for UI jobs only, after the fast tier passes)
+
+5. **Configure Actions** with read/write workflow permissions and allow Actions
+   to create pull requests, as detailed in **Automatic rollback for factory merges**
 
 ## Setup PROJECT_TOKEN
 
@@ -666,6 +748,8 @@ checks that the selected families actually differ.
 .github/workflows/
   factory-board.yml          # Auto-sync to GitHub Projects
   evals.yml                  # Offline agent-behavior evals on push/PR
+  factory-main-checks.yml    # Read-only canonical checks on each main push
+  factory-rollback.yml       # Failure-driven, human-reviewed revert PRs
 evals/
   run.py                     # Single offline eval runner (routing + safety)
   routing/, safety/          # Eval suites (unittest, stdlib only)
@@ -674,6 +758,7 @@ factory/
   mcp.json                   # Default-off optional MCP launch policy
   execution-routing.json     # Default-off job size/execution classifier and local fallback
   retries.json               # Execution retry budgets and backoff
+  rollback.json              # Inclusive post-merge monitoring window
   models.json                # Pipeline auto default and per-agent overrides
   checks.sh                  # Your test/lint/build commands
   release-checks.sh          # Slow E2E/agentic checks for UI jobs (after checks.sh passes)
@@ -683,12 +768,14 @@ factory/
   tests/test_mcp.py          # Offline MCP usage and transcript tests
   tests/test_workspace.py    # Offline workspace lifecycle/security tests
   tests/test_brain.py        # Offline brain injection, write-gate, freshness tests
+  tests/test_rollback.py     # Offline rollback, attribution, and workflow tests
   scorers/                   # LLM-as-a-judge rubrics, policy, and pure scoring helpers
   bin/self-improve           # Failure aggregation into one improvement PR (operator-scheduled)
   bin/mcp_policy.py          # Shared MCP policy validation and argv
   bin/brain_policy.py        # Shared brain injection into agent prompts
   bin/brain                  # Doc freshness check and operator PR command
   bin/workspace.py           # Remote API, transport, execution, and cleanup
+  bin/rollback               # Validated, idempotent main-failure rollback helper
   bin/job, gate, route       # Pipeline scripts
 ```
 

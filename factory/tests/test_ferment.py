@@ -229,7 +229,7 @@ sys.exit(int(os.environ.get('STUB_EXIT', '0')))
             "PATH": f"{self.bin}:{os.environ['PATH']}",
             "CAPTURE": str(self.capture),
             "KIMCHI_ACTIVE_FERMENT": "inherited-id",
-            "KIMCHI_PERMISSIONS": "prompt",
+            "KIMCHI_PERMISSIONS": "inherited-parent",
         })
         self.env.start()
         self.job = {"id": "003-complexity", "worktree": str(self.worktree),
@@ -268,7 +268,7 @@ sys.exit(int(os.environ.get('STUB_EXIT', '0')))
         self.assertIsNone(captured["active"])
         self.assertEqual(captured["cwd"], str(self.worktree.resolve()))
         self.assertFalse(marker.exists())
-        self.assertNotEqual(os.environ.get("KIMCHI_PERMISSIONS"), "auto")
+        self.assertEqual(os.environ.get("KIMCHI_PERMISSIONS"), "inherited-parent")
 
     def test_nonzero_status_is_preserved_after_sync(self):
         with mock.patch.dict(os.environ, {"STUB_EXIT": "37"}):

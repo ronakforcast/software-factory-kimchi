@@ -332,7 +332,38 @@ migration steps and related issues without adding closing directives. Existing
 Markdown screenshots are included only from absolute URLs or valid committed
 repository-relative images. No coverage metric is inferred, and no screenshot
 is captured, uploaded or stored by the generator.
+### Automatic rollback on main failure
 
+`.github/workflows/factory-main-checks.yml` (**Factory Main CI**) has only
+`contents: read`, checks out each triggering `main` push SHA, and runs the
+unchanged `bash factory/checks.sh`. Factory squash merges add exactly one
+`Factory-Merged-PR` and one `Factory-Merged-Issue` trailer from trusted job
+state. Manual merges without those trailers, non-factory commits, non-`push`
+events, other branches/workflows, and every CI conclusion except `failure`
+are intentional no-ops.
+
+`.github/workflows/factory-rollback.yml` handles completed Factory Main CI
+failures with only `contents`, pull-request, and issue write permissions. Its
+per-SHA concurrency never cancels in progress. `factory/bin/rollback`
+independently validates the event, exact merge SHA, original merged
+`factory/...` PR, base, issue, and `factory/rollback.json`. The default
+`monitoring_window_minutes` is 10 (positive finite numbers are supported),
+measured from PR `mergedAt` through workflow completion `updated_at`: exactly
+600 seconds is included, 601 seconds and negative intervals are ignored, and
+missing/malformed/zero/negative/Boolean/nonnumeric settings fail closed.
+
+Eligible rollbacks create only `factory/revert-<full SHA>` from fetched current
+`origin/main`, revert the exact squash commit, and open a human-reviewed PR
+against `main`; never force-push, merge/auto-merge it, or deploy. Stable
+per-SHA marked comments link the failed run and revert on the original PR and
+issue, with duplicate deliveries reusing the valid PR and comment threads.
+The original issue is reopened when needed and labeled `factory:reverted`
+(the helper creates the label idempotently). Existing unexpected branch/PR
+changes are not overwritten. Attribution, configuration, fetch/revert/push/PR,
+or notification failures instead publish best-effort diagnostics, apply
+`factory:needs-human`, and return nonzero without a success claim. See README
+for the required repository Actions workflow/PR settings and complete operator
+setup.
 ### Post-intake execution routing
 
 The same `route` command can run a cheap read-only classifier after intake ACCEPT. It is off
@@ -413,11 +444,15 @@ before any state changes.
     reviewer-ux.md            config default only when intake flags `ui`
     reviewer-ui.md            config default only when intake flags `ui`
     approver.md               auto default   APPROVE or ESCALATE
+.github/workflows/
+  factory-main-checks.yml     read-only canonical checks for every main push
+  factory-rollback.yml        least-privilege failed-run rollback orchestration
 factory/
   config.json                 concurrency, rounds, labels, routing, protected paths, prices
   mcp.json                    default-off optional MCP launch policy
   execution-routing.json      default-off execution classifier, size caps, local fallback
   retries.json                per-stage execution-error budgets and exponential backoff
+  rollback.json               positive inclusive post-merge monitoring window
   budget.json                 opt-in per-job, UTC daily and ISO-weekly cost limits
   models.json                 pipeline default (auto) and per-agent model overrides
   checks.sh                   your repo's checks (add your commands here)
@@ -433,7 +468,9 @@ factory/
   tests/test_mcp.py           offline MCP usage and transcript tests
   tests/test_workspace.py     offline workspace lifecycle and security tests
   tests/test_brain.py         offline brain injection, write-gate, and freshness tests
+  tests/test_rollback.py      offline rollback filters, attribution, recovery, and wiring
   bin/workspace.py            Kimchi API, source transport, remote PTY, and cleanup
+  bin/rollback                idempotent human-reviewed revert PR automation
   bin/spawn                   runs each factory agent as a headless Kimchi session
   bin/mcp_policy.py           shared MCP policy validation and literal argv
   bin/pr-body                 deterministic PR-body generation from specs, diffs and build evidence

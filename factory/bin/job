@@ -2052,7 +2052,10 @@ def cmd_merge(job):
     git(job, "push", "origin", job["branch"])
     if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
         gh("pr", "ready", str(job["pr"]))
-    gh("pr", "merge", str(job["pr"]), f"--{CONFIG['merge_method']}")
+    attribution = (f"Factory-Merged-PR: {job['pr']}\n"
+                   f"Factory-Merged-Issue: {job['issue']}")
+    gh("pr", "merge", str(job["pr"]), f"--{CONFIG['merge_method']}",
+       "--body", attribution)
     # GitHub may already have deleted the branch on merge.
     run(["git", "push", "origin", "--delete", job["branch"]], check=False)
     save(advance(sync(job), "merged"))
