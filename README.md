@@ -510,6 +510,7 @@ and PRs are never touched. A human applies the winning pair by editing
 `factory/models.json`. Real model runs happen only when an operator invokes
 the command — nothing in the pipeline or CI triggers it, and the tests mock
 every Kimchi session.
+
 ## Post-merge security scan
 
 `factory/bin/post-merge-scan` scans a clean snapshot of the configured base
