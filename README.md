@@ -670,6 +670,63 @@ Run the offline tests (no credentials or network required):
 python3 -m unittest discover -s factory/tests -v
 ```
 
+## Local gate slots and the session watchdog
+
+By default every local gate may run checks concurrently, and a full queue
+(`concurrency: 8`) can stack many checks and agent sessions on one machine.
+Two controls keep that in check; both are local-only and never touch the
+remote workspaces.
+
+**Gate slots.** The optional `factory/gate.json` caps concurrent local
+checks runs (the fast tier and the release tier, including `gate --merge`):
+
+```json
+{ "gate_slots": 2 }
+```
+
+`gate_slots` is a positive integer; when the file or the key is missing the
+pool has two slots. Each local gate holds one advisory `flock` under
+`factory/.locks/` (gitignored) for the duration of its checks and waits when
+the pool is full, releasing the slot on success, failure and error alike.
+A malformed policy or an acquisition error fails the gate with exit 2 before
+any check starts. Resize the pool while no local gates are running.
+
+**Worker defaults.** When they are unset, the gate exports conservative
+parallelism variables to local checks — `PYTEST_XDIST_AUTO_NUM_WORKERS`,
+`CARGO_BUILD_JOBS` and `CMAKE_BUILD_PARALLEL_LEVEL` at
+`min(max(cpu_count // 3, 2), 12)` (2 on a single core, 12 from 36 cores up).
+Anything you exported yourself wins, including an explicitly empty value.
+
+**Queue status.** `factory/bin/job queue` prints `GATE SLOTS:
+<occupied>/<capacity> in use (local)` on stderr — a status line, not an
+action row. It counts currently held locks (never leftover files, waiters or
+remote gates), probes the pool without waiting, and prints `GATE SLOTS:
+unavailable (<diagnostic>)` when the policy or the pool can't be read.
+Admission is unchanged: the `resume`/`new`/`hold`/`wait`/`skip` action rows,
+hold reasons and `BUDGET WARNING:` lines on stdout ignore gate occupancy.
+
+**Watchdog.** Every `factory/bin/spawn` launch records its agent, Kimchi
+child PID, start time, stage, round and OS process start in
+`factory/jobs/<job-id>/runtime/` (no prompts, command lines or environment
+values; concurrent launches each get their own file).
+`factory/bin/job watchdog [--idle-minutes N]` — default 15, positive whole
+minutes only — then reports, read-only, each recorded session whose idle
+time (from the later of its start and the newest
+`sessions/**/*.jsonl` mtime) reaches the threshold while the same process is
+still alive at ≤1% observed CPU. Exited, zombie, reused or unverifiable
+PIDs and malformed records are skipped. Each alert shows the job, agent,
+PID, idle time, CPU and the manual recovery command, e.g.:
+
+```bash
+factory/bin/job retry <job> build '<reason>'
+factory/bin/job retry <job> review --target code '<reason>'   # reviewer-code
+```
+
+The watchdog never signals a process, retries, writes job state or calls
+GitHub. Before retrying, confirm the original attempt has actually stopped
+and the job is still in that stage — reporting is deliberately separate from
+the automatic execution-retry budgets.
+
 ## Commands
 
 | Command | What it does |
@@ -804,6 +861,7 @@ factory/
   execution-routing.json     # Default-off job size/execution classifier and local fallback
   retries.json               # Execution retry budgets and backoff
   rollback.json              # Inclusive post-merge monitoring window
+  gate.json                  # Optional local gate-slot pool capacity (default 2)
   models.json                # Pipeline auto default and per-agent overrides
   checks.sh                  # Your test/lint/build commands
   release-checks.sh          # Slow E2E/agentic checks for UI jobs (after checks.sh passes)
@@ -814,6 +872,10 @@ factory/
   tests/test_workspace.py    # Offline workspace lifecycle/security tests
   tests/test_brain.py        # Offline brain injection, write-gate, freshness tests
   tests/test_rollback.py     # Offline rollback, attribution, and workflow tests
+  tests/test_gate_slots.py   # Offline gate-slot policy, occupancy, and acquire tests
+  tests/test_watchdog.py     # Offline session-watchdog threshold and false-positive tests
+  tests/test_queue_gate_slots.py
+                             # Offline queue gate-slot accounting tests
   scorers/                   # LLM-as-a-judge rubrics, policy, and pure scoring helpers
   bin/self-improve           # Failure aggregation into one improvement PR (operator-scheduled)
   bin/mcp_policy.py          # Shared MCP policy validation and argv
@@ -822,6 +884,7 @@ factory/
   bin/workspace.py           # Remote API, transport, execution, and cleanup
   bin/rollback               # Validated, idempotent main-failure rollback helper
   bin/job, gate, route       # Pipeline scripts
+  bin/gate_slots.py          # Shared local gate-slot pool policy, occupancy, and flock slots
 ```
 
 ## License

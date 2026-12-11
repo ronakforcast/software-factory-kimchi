@@ -71,9 +71,25 @@ class SpawnLaunchTests(unittest.TestCase):
 
         def fake_run(cmd, **kwargs):
             calls.append((list(cmd), kwargs))
-            return SimpleNamespace(returncode=0)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-        with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run):
+        class FakeChild:
+            """The Popen seam spawn launches Kimchi through."""
+
+            pid = 4242
+            returncode = 0
+
+            def __init__(self, *args, **kwargs):
+                calls.append((list(args[0]), kwargs))
+
+            def communicate(self):
+                return "", ""
+
+            def wait(self):
+                return 0
+
+        with mock.patch.object(spawn.subprocess, "Popen", side_effect=FakeChild), \
+                mock.patch.object(spawn.subprocess, "run", side_effect=fake_run):
             code = spawn.main(["builder", self.job_id, "--model", "evals-stub-model",
                                *extra_args], repo=self.root, task="build the spec")
         self.assertEqual(code, 0)

@@ -94,6 +94,16 @@ class BoardPublicationTest(unittest.TestCase):
             job_module.publish_board(self.job)
         run.assert_not_called()
 
+    def test_a_missing_board_sync_script_never_fails_the_transition(self):
+        job_dir = self.repo / "factory" / "jobs" / self.job["id"]
+        job_dir.mkdir(parents=True)
+        (job_dir / "job.json").write_text("{}")
+        missing = self.repo / "factory" / "bin" / "board-sync"
+        with mock.patch.object(job_module, "BIN", missing.parent), \
+                mock.patch.object(job_module.subprocess, "run",
+                                  side_effect=FileNotFoundError(2, "No such file")):
+            job_module.publish_board(self.job)
+
 
 if __name__ == "__main__":
     unittest.main()

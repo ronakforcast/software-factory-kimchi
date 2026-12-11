@@ -630,6 +630,11 @@ setup, and operational details.
    budget is exhausted. A factory budget hold affects only `new` and replied
    needs-info rows, never running-stage `resume` rows. `BUDGET WARNING:` lines
    are status, not action rows; surface them unchanged in the run output.
+   `job queue` also prints one `GATE SLOTS: <occupied>/<capacity> in use
+   (local)` line on stderr (or `GATE SLOTS: unavailable (<diagnostic>)`):
+   that is the local check-pool status, also not an action row. Gate-slot
+   occupancy never changes admission — don't hold `resume` or `new` rows
+   because the local slots are busy.
 2. Start every `resume` and `new` line, nothing else. Don't judge issues
    yourself: every new issue goes to intake, which decides whether it gets
    built. For a new issue, `factory/bin/job create <n>` prints the job id;

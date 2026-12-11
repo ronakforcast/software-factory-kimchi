@@ -4,6 +4,7 @@
 /factory/priority-cache.json
 /factory/prioritize-sessions/
 /factory/benchmark/
+/factory/.locks/
 /.worktrees/
 /.kimchi/ferments/
 

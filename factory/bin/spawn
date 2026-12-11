@@ -9,6 +9,11 @@ factory brain merged in by brain_policy, is appended as the system
 prompt, the job's absolute session directory is used, and the job is
 synced after the session exits. This replaces in-process subagents: every
 factory agent is its own Kimchi session.
+
+Each launch writes one job-local runtime record (agent, child PID, start
+time, stage and round, OS process start) to factory/jobs/<job-id>/runtime/,
+which the read-only `job watchdog` reads to flag suspected stalls. Records
+hold no prompts, command lines or environment values.
 """
 
 import argparse
@@ -16,6 +21,8 @@ import json
 import os
 import subprocess
 import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -106,6 +113,43 @@ def route_model(agent, repo):
     return result.stdout.strip()
 
 
+def process_start_time(pid):
+    """The OS-reported start time of pid, or None; detects PID reuse later."""
+    try:
+        res = subprocess.run(["ps", "-p", str(pid), "-o", "lstart="],
+                             capture_output=True, text=True, check=False)
+    except OSError:
+        return None
+    if res.returncode != 0:
+        return None
+    return res.stdout.strip() or None
+
+
+def record_session(job_dir, agent, child, job):
+    """Write the job-local launch record for a running Kimchi child.
+
+    Concurrent launches each get their own file, so no record is ever
+    overwritten. A failed record write warns and never fails the launch.
+    """
+    try:
+        started = datetime.now(timezone.utc)
+        record = {
+            "agent": agent,
+            "pid": child.pid,
+            "started_at": started.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "started_epoch": started.timestamp(),
+            "stage": job.get("stage"),
+            "round": job.get("round"),
+            "process_start": process_start_time(child.pid),
+        }
+        runtime = job_dir / "runtime"
+        runtime.mkdir(parents=True, exist_ok=True)
+        path = runtime / f"{agent}-{child.pid}-{time.time_ns()}.json"
+        path.write_text(json.dumps(record, indent=2) + "\n")
+    except OSError as exc:
+        print(f"spawn: couldn't record the session launch: {exc}", file=sys.stderr)
+
+
 def build_command(agent, job_id, model, task, repo, cwd):
     job_dir = repo / "factory" / "jobs" / job_id
     sessions = (job_dir / "sessions").resolve()
@@ -167,18 +211,26 @@ def main(argv=None, repo=REPO, task=None):
         if artifact:
             # A read-only agent cannot write its own artifact: the launcher
             # captures the headless run's stdout and writes the file.
-            result = subprocess.run(command, cwd=cwd, env=env, check=False,
-                                    stdout=subprocess.PIPE, text=True,
-                                    errors="replace")
+            child = subprocess.Popen(command, cwd=cwd, env=env,
+                                     stdout=subprocess.PIPE, text=True,
+                                     errors="replace")
         else:
-            result = subprocess.run(command, cwd=cwd, env=env, check=False)
-        returncode = result.returncode
+            child = subprocess.Popen(command, cwd=cwd, env=env)
     except OSError as exc:
         print(f"spawn: couldn't invoke kimchi: {exc}", file=sys.stderr)
+        # A launch that never started leaves no record of a running attempt.
         returncode = 2
+    else:
+        record_session(job_dir, args.agent, child, job)
+        stdout = None
+        if artifact:
+            stdout, _ = child.communicate()
+        else:
+            child.wait()
+        returncode = child.returncode
 
     if artifact and returncode == 0:
-        reply = result.stdout if isinstance(result.stdout, str) else ""
+        reply = stdout if isinstance(stdout, str) else ""
         try:
             path = write_report(args.agent, job_dir, reply)
         except OSError as exc:

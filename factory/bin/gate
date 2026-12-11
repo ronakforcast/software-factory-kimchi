@@ -17,7 +17,10 @@ report's "## Release checks" section; a non-zero release exit fails the gate
 exactly like a failed fast check. When Kimchi Remote Workspace credentials are
 configured (KIMCHI_API_KEY, KIMCHI_ORG_ID, KIMCHI_GITHUB_TOKEN_SECRET_ID) the
 checks run in an isolated workspace; otherwise they run locally in the job's
-worktree. It also fails when the branch modifies or deletes a file matching
+worktree, holding one of the shared local gate slots from gate_slots (waiting
+while the pool is full) and running with conservative parallelism defaults
+where the operator set none. Remote gates never touch the pool. It also fails
+when the branch modifies or deletes a file matching
 config.json `protected_paths` (fnmatch patterns, where `*` also matches `/`).
 Adding new files is fine. The same rule guards the operator's factory
 brain: a branch may add it but never modify, delete or rename an existing
@@ -33,6 +36,7 @@ import time
 from pathlib import Path
 
 import workspace
+import gate_slots
 
 REPO = Path(__file__).resolve().parents[2]
 FACTORY = REPO / "factory"
@@ -41,6 +45,12 @@ CHECKS = FACTORY / "checks.sh"
 RELEASE_CHECKS = FACTORY / "release-checks.sh"
 BRAIN = Path("factory") / "brain.md"
 TAIL = 80
+
+# Conservative parallelism defaults for local checks only. A remote workspace
+# runs the script on its own runner, which does not take the host's check
+# environment through.
+PARALLEL_DEFAULT_KEYS = ("PYTEST_XDIST_AUTO_NUM_WORKERS", "CARGO_BUILD_JOBS",
+                         "CMAKE_BUILD_PARALLEL_LEVEL")
 
 
 def die(msg):
@@ -87,14 +97,52 @@ def remote_configured():
     return all(os.environ.get(name) for name in ("KIMCHI_API_KEY", "KIMCHI_ORG_ID"))
 
 
+def default_parallelism():
+    """Conservative worker count for local checks: min(max(cpu/3, 2), 12)."""
+    return min(max((os.cpu_count() or 1) // 3, 2), 12)
+
+
+def local_check_env(base=None):
+    """Environment for local checks, defaulting parallelism where unset.
+
+    Values the operator already set win, including an explicitly empty one.
+    """
+    env = dict(os.environ if base is None else base)
+    workers = str(default_parallelism())
+    for key in PARALLEL_DEFAULT_KEYS:
+        if key not in env:
+            env[key] = workers
+    return env
+
+
+def local_checks(worktree, script, environ=None):
+    """Run one checks script locally inside a gate slot, waiting while the pool is full.
+
+    A malformed gate.json policy or a slot acquisition error is an execution
+    failure (exit 2) before any check starts.
+    """
+    try:
+        capacity = gate_slots.load_policy(FACTORY)
+        with gate_slots.acquire(FACTORY, capacity):
+            return subprocess.run(["bash", str(script)], cwd=worktree,
+                                  env=local_check_env(environ),
+                                  capture_output=True, text=True)
+    except gate_slots.GatePolicyError as e:
+        die(f"gate slots: {e}")
+
+
 def run_checks(worktree, log_path, job_id="unknown", script=None, environ=None):
-    """Run a checks script remotely when configured, else locally; return code, output, seconds."""
+    """Run a checks script remotely when configured, else locally; return code, output, seconds.
+
+    A local run holds one of the shared gate slots for the whole script, so a
+    full queue waits instead of stacking unbounded checks on one machine. A
+    remote run uses its own workspace and never touches the pool.
+    """
     script = CHECKS if script is None else script
     start = time.monotonic()
     if not remote_configured():
+        res = local_checks(worktree, script, environ)
         with log_path.open("w") as log:
-            res = subprocess.run(["bash", str(script)], cwd=worktree, env=environ,
-                                 capture_output=True, text=True)
             output = res.stdout + res.stderr
             log.write(output)
         return res.returncode, output, int(time.monotonic() - start)

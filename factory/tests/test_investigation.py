@@ -359,11 +359,19 @@ class LauncherReportTests(unittest.TestCase):
         job_script.save(job)
         return job
 
-    def spawn_investigator(self, reply, repo):
-        def fake_run(command, **kwargs):
-            return mock.Mock(returncode=0, stdout=reply)
+    def spawn_investigator(self, reply, repo, returncode=0):
+        child = mock.Mock(returncode=returncode, pid=4242)
+        child.communicate.return_value = (reply, "")
 
-        with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
+        def fake_popen(command, **kwargs):
+            return child
+
+        def fake_run(command, **kwargs):
+            # process_start_time and the post-exit sync land here.
+            return mock.Mock(returncode=0, stdout="")
+
+        with mock.patch.object(spawn.subprocess, "Popen", side_effect=fake_popen), \
+                mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
                 mock.patch.object(spawn, "route_model", return_value="auto"):
             return spawn.main(["investigator", JOB_ID], repo=repo, task="look around")
 
@@ -392,13 +400,7 @@ class LauncherReportTests(unittest.TestCase):
     def test_a_failed_run_leaves_no_report_to_validate(self):
         repo = self.make_repo()
         job = self.make_job()
-
-        def fake_run(command, **kwargs):
-            return mock.Mock(returncode=3, stdout=report())
-
-        with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
-                mock.patch.object(spawn, "route_model", return_value="auto"):
-            self.assertEqual(spawn.main(["investigator", JOB_ID], repo=repo, task="x"), 3)
+        self.assertEqual(self.spawn_investigator(report(), repo, returncode=3), 3)
 
         with self.assertRaisesRegex(job_script.ExecutionError, "doesn't exist"):
             job_script.advance(job, "spec")
@@ -411,12 +413,7 @@ class LauncherReportTests(unittest.TestCase):
         self.assertTrue((self.dir / "investigation.md").exists())
 
         # The run crashes: its reply never becomes a report.
-        def fake_run(command, **kwargs):
-            return mock.Mock(returncode=3, stdout=report())
-
-        with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
-                mock.patch.object(spawn, "route_model", return_value="auto"):
-            spawn.main(["investigator", JOB_ID], repo=repo, task="x")
+        self.assertEqual(self.spawn_investigator(report(), repo, returncode=3), 3)
 
         self.assertFalse((self.dir / "investigation.md").exists())
         self.assertTrue((self.dir / "investigation-1.md").exists())

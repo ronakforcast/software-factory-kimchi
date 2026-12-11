@@ -6,6 +6,8 @@ import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -17,6 +19,24 @@ SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
 spawn = importlib.util.module_from_spec(SPEC)
 LOADER.exec_module(spawn)
 
+OS_START = "Thu Dec 11 10:00:00 2026"
+_PID = iter(range(4000, 100000))
+
+
+class FakeChild:
+    """A finished Kimchi child: the Popen seam spawn records and waits on."""
+
+    def __init__(self, returncode=0, stdout=None, pid=None):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.pid = pid if pid is not None else next(_PID)
+
+    def communicate(self):
+        return self.stdout, ""
+
+    def wait(self):
+        return self.returncode
+
 
 class SpawnTest(unittest.TestCase):
     def make_repo(self, root, job_id="001-test", agent="intake"):
@@ -25,8 +45,37 @@ class SpawnTest(unittest.TestCase):
         (repo / ".kimchi" / "agents" / f"{agent}.md").write_text(f"{agent} contract\n")
         job_dir = repo / "factory" / "jobs" / job_id
         job_dir.mkdir(parents=True)
-        (job_dir / "job.json").write_text(json.dumps({"id": job_id, "worktree": str(repo)}))
+        (job_dir / "job.json").write_text(json.dumps(
+            {"id": job_id, "worktree": str(repo), "stage": "build", "round": 1}))
         return repo
+
+    def fake_launch(self, child=None, popen_error=None):
+        """Patch the Kimchi Popen and every other subprocess; return the calls."""
+        calls = {"popen": [], "run": []}
+
+        def fake_popen(command, **kwargs):
+            calls["popen"].append((command, kwargs))
+            if popen_error is not None:
+                raise popen_error
+            return child if child is not None else FakeChild()
+
+        def fake_run(command, **kwargs):
+            calls["run"].append((command, kwargs))
+            # process_start_time and the post-exit sync both land here.
+            return mock.Mock(returncode=0, stdout="")
+
+        popen_patcher = mock.patch.object(spawn.subprocess, "Popen", side_effect=fake_popen)
+        run_patcher = mock.patch.object(spawn.subprocess, "run", side_effect=fake_run)
+        popen_patcher.start()
+        run_patcher.start()
+        self.addCleanup(popen_patcher.stop)
+        self.addCleanup(run_patcher.stop)
+        return calls
+
+    def launch(self, repo, task="hello", agent="intake", job_id="001-test", child=None):
+        with mock.patch.object(spawn, "route_model", return_value="kimchi-dev/kimi-k2.6"):
+            rc = spawn.main([agent, job_id], repo=repo, task=task)
+        return rc
 
     def test_build_command_uses_session_dir_model_and_contract(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -77,61 +126,37 @@ class SpawnTest(unittest.TestCase):
             job_dir = repo / "factory" / "jobs" / "001-test"
             reply = ("OUTCOME: CONTINUE\n\n## Summary\n- checked\n\n"
                      "## Draft acceptance criteria\n1. The stage appears.\n")
-
-            def fake_run(command, **kwargs):
-                return mock.Mock(returncode=0, stdout=reply)
-
-            with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
-                    mock.patch.object(spawn, "route_model", return_value="m"):
-                rc = spawn.main(["investigator", "001-test"], repo=repo, task="x")
+            self.fake_launch(FakeChild(returncode=0, stdout=reply))
+            rc = self.launch(repo, agent="investigator")
 
             self.assertEqual(rc, 0)
             report = job_dir / "investigation.md"
             self.assertTrue(report.exists())
             self.assertEqual(report.read_text(), reply)
 
-    def test_investigator_run_captures_stdout_instead_of_inheriting_it(self):
+    def test_investigator_launch_captures_stdout_instead_of_inheriting_it(self):
         with tempfile.TemporaryDirectory() as temp:
             repo = self.make_repo(temp, agent="investigator")
-            calls = []
+            calls = self.fake_launch(FakeChild(stdout="OUTCOME: CONTINUE\n"))
+            self.launch(repo, agent="investigator")
 
-            def fake_run(command, **kwargs):
-                calls.append((command, kwargs))
-                return mock.Mock(returncode=0, stdout="OUTCOME: CONTINUE\n")
-
-            with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
-                    mock.patch.object(spawn, "route_model", return_value="m"):
-                spawn.main(["investigator", "001-test"], repo=repo, task="x")
-
-            self.assertEqual(calls[0][1]["stdout"], spawn.subprocess.PIPE)
-            self.assertEqual(calls[0][1]["text"], True)
+            self.assertEqual(calls["popen"][0][1]["stdout"], spawn.subprocess.PIPE)
+            self.assertEqual(calls["popen"][0][1]["text"], True)
 
     def test_ordinary_agents_keep_their_stdout_on_the_terminal(self):
         with tempfile.TemporaryDirectory() as temp:
             repo = self.make_repo(temp, agent="intake")
-            calls = []
+            calls = self.fake_launch()
+            self.launch(repo)
 
-            def fake_run(command, **kwargs):
-                calls.append((command, kwargs))
-                return mock.Mock(returncode=0, stdout="")
-
-            with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
-                    mock.patch.object(spawn, "route_model", return_value="m"):
-                spawn.main(["intake", "001-test"], repo=repo, task="x")
-
-            self.assertNotIn("stdout", calls[0][1])
+            self.assertNotIn("stdout", calls["popen"][0][1])
 
     def test_a_failed_investigator_run_writes_no_report(self):
         with tempfile.TemporaryDirectory() as temp:
             repo = self.make_repo(temp, agent="investigator")
             job_dir = repo / "factory" / "jobs" / "001-test"
-
-            def fake_run(command, **kwargs):
-                return mock.Mock(returncode=3, stdout="OUTCOME: CONTINUE\n")
-
-            with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
-                    mock.patch.object(spawn, "route_model", return_value="m"):
-                rc = spawn.main(["investigator", "001-test"], repo=repo, task="x")
+            self.fake_launch(FakeChild(returncode=3, stdout="OUTCOME: CONTINUE\n"))
+            rc = self.launch(repo, agent="investigator")
 
             self.assertEqual(rc, 3)
             self.assertFalse((job_dir / "investigation.md").exists())
@@ -141,13 +166,8 @@ class SpawnTest(unittest.TestCase):
             repo = self.make_repo(temp, agent="investigator")
             job_dir = repo / "factory" / "jobs" / "001-test"
             (job_dir / "investigation.md").write_text("OUTCOME: CONTINUE\nold\n")
-
-            def fake_run(command, **kwargs):
-                return mock.Mock(returncode=0, stdout="OUTCOME: CONTINUE\nnew\n")
-
-            with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
-                    mock.patch.object(spawn, "route_model", return_value="m"):
-                spawn.main(["investigator", "001-test"], repo=repo, task="x")
+            self.fake_launch(FakeChild(stdout="OUTCOME: CONTINUE\nnew\n"))
+            self.launch(repo, agent="investigator")
 
             self.assertFalse((job_dir / "investigation.md").read_text().endswith("old\n"))
             self.assertTrue((job_dir / "investigation-1.md").exists())
@@ -157,13 +177,8 @@ class SpawnTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             repo = self.make_repo(temp, agent="investigator")
             job_dir = repo / "factory" / "jobs" / "001-test"
-
-            def fake_run(command, **kwargs):
-                return mock.Mock(returncode=0, stdout="I could not finish the check.\n")
-
-            with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
-                    mock.patch.object(spawn, "route_model", return_value="m"):
-                spawn.main(["investigator", "001-test"], repo=repo, task="x")
+            self.fake_launch(FakeChild(stdout="I could not finish the check.\n"))
+            self.launch(repo, agent="investigator")
 
             written = (job_dir / "investigation.md").read_text()
             self.assertIn("could not finish", written)
@@ -173,18 +188,10 @@ class SpawnTest(unittest.TestCase):
         for agent, expected in (("investigator", "plan"), ("intake", "auto")):
             with self.subTest(agent=agent), tempfile.TemporaryDirectory() as temp:
                 repo = self.make_repo(temp, agent=agent)
-                calls = []
-
-                def fake_run(command, **kwargs):
-                    calls.append((command, kwargs))
-                    return mock.Mock(returncode=0)
-
-                with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
-                        mock.patch.object(spawn, "route_model", return_value="m"):
-                    rc = spawn.main([agent, "001-test"], repo=repo, task="x")
-                self.assertEqual(rc, 0)
-                self.assertEqual(calls[0][1]["env"]["KIMCHI_PERMISSIONS"], expected)
-                command = calls[0][0]
+                calls = self.fake_launch()
+                self.launch(repo, agent=agent)
+                self.assertEqual(calls["popen"][0][1]["env"]["KIMCHI_PERMISSIONS"], expected)
+                command = calls["popen"][0][0]
                 self.assertEqual("--approve" in command, expected == "auto")
                 self.assertEqual("--plan" in command, expected == "plan")
 
@@ -200,18 +207,6 @@ class SpawnTest(unittest.TestCase):
         path.write_text(content if content is not None else '{"mcpServers": {}}')
         return path
 
-    def launch(self, repo, task="hello"):
-        calls = []
-
-        def fake_run(command, **kwargs):
-            calls.append((command, kwargs))
-            return mock.Mock(returncode=0)
-
-        with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
-             mock.patch.object(spawn, "route_model", return_value="kimchi-dev/kimi-k2.6"):
-            rc = spawn.main(["intake", "001-test"], repo=repo, task=task)
-        return rc, calls
-
     def test_main_rejects_unknown_job(self):
         with tempfile.TemporaryDirectory() as temp:
             self.assertEqual(spawn.main(["intake", "nope"], repo=temp, task="x"), 2)
@@ -224,21 +219,15 @@ class SpawnTest(unittest.TestCase):
     def test_main_runs_kimchi_and_syncs(self):
         with tempfile.TemporaryDirectory() as temp:
             repo = self.make_repo(temp)
-            calls = []
-
-            def fake_run(command, **kwargs):
-                calls.append((command, kwargs))
-                return mock.Mock(returncode=0)
-
-            with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
-                 mock.patch.object(spawn, "route_model", return_value="kimchi-dev/kimi-k2.6"):
-                rc = spawn.main(["intake", "001-test"], repo=repo, task="hello")
+            calls = self.fake_launch()
+            rc = self.launch(repo)
 
             self.assertEqual(rc, 0)
-            self.assertEqual(calls[0][0][:3], ["kimchi", "-p", "hello"])
-            self.assertEqual(calls[0][1]["env"]["KIMCHI_PERMISSIONS"], "auto")
-            self.assertEqual(calls[0][1]["cwd"], repo.resolve())
-            self.assertEqual(calls[1][0][-2:], ["sync", "001-test"])
+            self.assertEqual(calls["popen"][0][0][:3], ["kimchi", "-p", "hello"])
+            self.assertEqual(calls["popen"][0][1]["env"]["KIMCHI_PERMISSIONS"], "auto")
+            self.assertEqual(calls["popen"][0][1]["cwd"], repo.resolve())
+            sync_calls = [c for c in calls["run"] if c[0][-2:] == ["sync", "001-test"]]
+            self.assertEqual(len(sync_calls), 1, "the job is synced after the session exits")
 
     def test_main_falls_back_to_repo_when_worktree_missing(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -246,27 +235,15 @@ class SpawnTest(unittest.TestCase):
             job_dir = repo / "factory" / "jobs" / "001-test"
             (job_dir / "job.json").write_text(json.dumps(
                 {"id": "001-test", "worktree": str(repo / "missing")}))
-            calls = []
-
-            def fake_run(command, **kwargs):
-                calls.append((command, kwargs))
-                return mock.Mock(returncode=0)
-
-            with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
-                 mock.patch.object(spawn, "route_model", return_value="m"):
-                self.assertEqual(spawn.main(["intake", "001-test"], repo=repo, task="x"), 0)
-            self.assertEqual(calls[0][1]["cwd"], repo.resolve())
+            calls = self.fake_launch()
+            self.launch(repo)
+            self.assertEqual(calls["popen"][0][1]["cwd"], repo.resolve())
 
     def test_main_propagates_kimchi_failure(self):
         with tempfile.TemporaryDirectory() as temp:
             repo = self.make_repo(temp)
-
-            def fake_run(command, **kwargs):
-                return mock.Mock(returncode=3 if command[0] == "kimchi" else 0)
-
-            with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
-                 mock.patch.object(spawn, "route_model", return_value="m"):
-                self.assertEqual(spawn.main(["intake", "001-test"], repo=repo, task="x"), 3)
+            self.fake_launch(FakeChild(returncode=3))
+            self.assertEqual(self.launch(repo), 3)
 
     def test_enabled_policy_adds_one_resolved_mcp_config(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -284,9 +261,10 @@ class SpawnTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             repo = self.make_repo(temp)
             self.write_policy(repo, {"enabled": False, "config_path": "missing.json"})
-            rc, calls = self.launch(repo)
+            calls = self.fake_launch()
+            rc = self.launch(repo)
             self.assertEqual(rc, 0)
-            self.assertNotIn("--mcp-config", calls[0][0])
+            self.assertNotIn("--mcp-config", calls["popen"][0][0])
 
     def test_enabled_launch_inherits_environment_without_leaking_config(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -299,11 +277,12 @@ class SpawnTest(unittest.TestCase):
             }))
             self.write_policy(repo, {"enabled": True, "config_path": "mcp-servers.json"})
             stderr = io.StringIO()
+            calls = self.fake_launch()
             with mock.patch.dict(os.environ, {"MCP_CREDENTIAL_MARKER": marker}), \
                  contextlib.redirect_stderr(stderr):
-                rc, calls = self.launch(repo)
+                rc = self.launch(repo)
             self.assertEqual(rc, 0)
-            command, kwargs = calls[0]
+            command, kwargs = calls["popen"][0]
             self.assertEqual(command.count("--mcp-config"), 1)
             self.assertEqual(kwargs["env"]["MCP_CREDENTIAL_MARKER"], marker)
             self.assertNotIn(marker, (repo / "factory/jobs/001-test/job.json").read_text())
@@ -329,10 +308,11 @@ class SpawnTest(unittest.TestCase):
                                       '{"token": "credential-value-9d2f", broken}')
                 self.write_policy(repo, policy)
                 stderr = io.StringIO()
+                calls = self.fake_launch()
                 with contextlib.redirect_stderr(stderr):
-                    rc, calls = self.launch(repo)
+                    rc = self.launch(repo)
                 self.assertEqual(rc, 2)
-                self.assertEqual(calls, [])
+                self.assertEqual(calls["popen"], [])
                 self.assertNotIn("credential-value-9d2f", stderr.getvalue())
                 self.assertNotIn("mcpServers", stderr.getvalue())
 
@@ -345,11 +325,117 @@ class SpawnTest(unittest.TestCase):
             config.chmod(0)
             try:
                 self.write_policy(repo, {"enabled": True, "config_path": "mcp-servers.json"})
-                rc, calls = self.launch(repo)
+                rc, calls = self.launch(repo), self.fake_launch()
             finally:
                 config.chmod(0o600)
             self.assertEqual(rc, 2)
-            self.assertEqual(calls, [])
+            self.assertEqual(calls["popen"], [])
+
+    # ---- Launch metadata (acceptance criterion 5) ----------------------------
+
+    def test_launch_records_agent_pid_and_start_time(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self.make_repo(temp)
+            job_dir = repo / "factory" / "jobs" / "001-test"
+            child = FakeChild(pid=4242)
+            calls = self.fake_launch(child)
+            with mock.patch.object(spawn, "process_start_time", return_value=OS_START):
+                rc = self.launch(repo)
+
+            self.assertEqual(rc, 0)
+            records = list((job_dir / "runtime").glob("*.json"))
+            self.assertEqual(len(records), 1)
+            record = json.loads(records[0].read_text())
+            self.assertEqual(record["agent"], "intake")
+            self.assertEqual(record["pid"], 4242)
+            self.assertEqual(record["stage"], "build")
+            self.assertEqual(record["round"], 1)
+            self.assertEqual(record["process_start"], OS_START)
+            self.assertRegex(record["started_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+            self.assertIsInstance(record["started_epoch"], float)
+            self.assertLessEqual(record["started_epoch"], time.time())
+            self.assertNotIn("command", record)
+            self.assertNotIn("env", record)
+
+    def test_concurrent_reviewer_launches_get_distinct_records(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self.make_repo(temp, agent="reviewer-code")
+            job_dir = repo / "factory" / "jobs" / "001-test"
+            (job_dir / "job.json").write_text(json.dumps(
+                {"id": "001-test", "worktree": str(repo), "stage": "review", "round": 2}))
+            lock = threading.Lock()
+            started = []
+            both_started = threading.Event()
+
+            class BlockingChild(FakeChild):
+                def wait(self):
+                    with lock:
+                        started.append(self.pid)
+                        if len(started) == 2:
+                            both_started.set()
+                    self.assertTrue(both_started.wait(10), "both launches must run")
+                    return self.returncode
+
+            children = iter([BlockingChild(pid=111), BlockingChild(pid=222)])
+
+            def fake_popen(command, **kwargs):
+                return next(children)
+
+            def fake_run(command, **kwargs):
+                return mock.Mock(returncode=0, stdout="")
+
+            with mock.patch.object(spawn.subprocess, "Popen", side_effect=fake_popen), \
+                 mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(spawn, "route_model", return_value="m"), \
+                 mock.patch.object(spawn, "process_start_time", return_value=OS_START):
+                threads = [threading.Thread(
+                    target=spawn.main,
+                    args=(["reviewer-code", "001-test"],),
+                    kwargs={"repo": repo, "task": "secret prompt words"}) for _ in range(2)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout=10)
+                self.assertEqual(len(started), 2, "both launches must start before either exits")
+
+            records = sorted((job_dir / "runtime").glob("*.json"))
+            self.assertEqual(len(records), 2)
+            payloads = [json.loads(path.read_text()) for path in records]
+            self.assertEqual({p["pid"] for p in payloads}, {111, 222})
+            self.assertEqual({p["agent"] for p in payloads}, {"reviewer-code"})
+            for payload in payloads:
+                self.assertEqual(payload["stage"], "review")
+                self.assertEqual(payload["round"], 2)
+                self.assertNotIn("secret prompt", json.dumps(payload))
+                self.assertNotIn("KIMCHI", json.dumps(payload))
+
+    def test_a_failed_child_launch_leaves_no_record(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self.make_repo(temp)
+            job_dir = repo / "factory" / "jobs" / "001-test"
+            calls = self.fake_launch(popen_error=OSError("kimchi missing"))
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = self.launch(repo)
+
+            self.assertEqual(rc, 2)
+            runtime = job_dir / "runtime"
+            self.assertFalse(runtime.exists() and any(runtime.glob("*.json")))
+            # The post-exit sync still runs, like any other launch outcome.
+            self.assertTrue(any(c[0][-2:] == ["sync", "001-test"] for c in calls["run"]))
+
+    def test_process_start_time_uses_ps(self):
+        with mock.patch.object(spawn.subprocess, "run",
+                               return_value=mock.Mock(returncode=0,
+                                                      stdout=f"{OS_START}\n")) as run:
+            self.assertEqual(spawn.process_start_time(4242), OS_START)
+            self.assertEqual(run.call_args[0][0], ["ps", "-p", "4242", "-o", "lstart="])
+        with mock.patch.object(spawn.subprocess, "run",
+                               return_value=mock.Mock(returncode=1, stdout="")):
+            self.assertIsNone(spawn.process_start_time(4242))
+        with mock.patch.object(spawn.subprocess, "run",
+                               return_value=mock.Mock(returncode=0, stdout="")):
+            self.assertIsNone(spawn.process_start_time(4242))
 
 
 if __name__ == "__main__":

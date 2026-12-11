@@ -23,6 +23,8 @@ Usage:
   job execution <job> <json>     record the execution decision (called by factory/bin/route)
   job sync <job>                 refresh progress, reviews, gate and cost; publish the board
   job watch <job>                sync immediately and every 30 seconds while the job is active
+  job watchdog [--idle-minutes N]
+                                 read-only report of suspected stalled spawn sessions
   job teleport <job> poll        offer/monitor teleport once; synchronize a finished session
   job score [<job>...]           score finished jobs' transcripts with the LLM judge;
                                  explicit jobs always score, no args batches all finished
@@ -58,6 +60,7 @@ sys.path.insert(0, str(FACTORY))
 import workspace  # noqa: E402
 import priorities  # noqa: E402
 import reviewer_routing  # noqa: E402
+import gate_slots  # noqa: E402
 from scorers import scoring  # noqa: E402
 
 LABELS = CONFIG["labels"]
@@ -227,11 +230,16 @@ def publish_board(job):
     """
     if not (REPO / "factory" / "jobs" / job["id"] / "job.json").exists():
         return
-    subprocess.run(
-        [str(BIN / "board-sync"), job["id"]],
-        cwd=REPO, check=False,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    try:
+        subprocess.run(
+            [str(BIN / "board-sync"), job["id"]],
+            cwd=REPO, check=False,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        # A missing or unusable board-sync script must never fail a
+        # transition: the board is a mirror of the job, not its state.
+        return
 
 
 def all_jobs():
@@ -1700,6 +1708,216 @@ def cmd_retry_args(args):
     cmd_retry(job, stage, target, " ".join(rest), artifact=artifact)
 
 
+# ---- Session watchdog -------------------------------------------------------
+
+# spawn writes one launch record per running Kimchi child here, separate from
+# job.json; the watchdog only reads them.
+RUNTIME_DIRNAME = "runtime"
+DEFAULT_IDLE_MINUTES = 15
+WATCHDOG_CPU_LIMIT = 1.0
+WATCHDOG_REASON = "idle session suspected stall"
+WATCHDOG_USAGE = "usage: job watchdog [--idle-minutes <positive whole minutes>]"
+
+
+def runtime_records(job_id):
+    """Every spawn launch record for a job; malformed or unreadable ones are None."""
+    root = job_dir(job_id) / RUNTIME_DIRNAME
+    if not root.is_dir():
+        return []
+    records = []
+    for path in sorted(root.glob("*.json")):
+        try:
+            record = json.loads(path.read_text())
+        except (OSError, ValueError):
+            record = None
+        records.append((path, record))
+    return records
+
+
+def newest_transcript_mtime(job_id):
+    """Newest mtime in POSIX seconds under the job's sessions/**/*.jsonl, or None."""
+    root = job_dir(job_id) / "sessions"
+    if not root.is_dir():
+        return None
+    newest = None
+    for path in root.rglob("*.jsonl"):
+        try:
+            mtime = path.stat().st_mtime_ns / 1e9
+        except OSError:
+            continue
+        if newest is None or mtime > newest:
+            newest = mtime
+    return newest
+
+
+def ps_snapshot(pid):
+    """(stat, cpu percent, OS process start) for pid, or None once it has exited."""
+    try:
+        res = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "stat=", "-o", "%cpu=", "-o", "lstart="],
+            capture_output=True, text=True, check=False,
+        )
+    except OSError:
+        return None
+    lines = [line for line in res.stdout.splitlines() if line.strip()]
+    if res.returncode != 0 or not lines:
+        return None
+    parts = lines[0].split(None, 2)
+    if len(parts) < 3:
+        return None
+    try:
+        return parts[0], float(parts[1]), parts[2].strip()
+    except ValueError:
+        return None
+
+
+def record_start_epoch(record):
+    """A launch record's start time as an epoch float, or None when malformed."""
+    epoch = record.get("started_epoch")
+    if isinstance(epoch, (int, float)) and not isinstance(epoch, bool):
+        return float(epoch)
+    started = record.get("started_at")
+    if isinstance(started, str):
+        try:
+            parsed = datetime.strptime(started, "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            return None
+        return parsed.replace(tzinfo=timezone.utc).timestamp()
+    return None
+
+
+def valid_watchdog_record(record):
+    """Unpack a usable launch record, or None when any needed field is missing."""
+    if not isinstance(record, dict):
+        return None
+    agent = record.get("agent")
+    pid = record.get("pid")
+    round_number = record.get("round")
+    stage = record.get("stage")
+    process_start = record.get("process_start")
+    if not isinstance(agent, str) or not agent.strip():
+        return None
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid < 1:
+        return None
+    if isinstance(round_number, bool) or not isinstance(round_number, int):
+        return None
+    if not isinstance(stage, str) or not stage.strip():
+        return None
+    if not isinstance(process_start, str) or not process_start.strip():
+        return None
+    started = record_start_epoch(record)
+    if started is None:
+        return None
+    return agent, pid, round_number, stage, process_start, started
+
+
+def watchdog_retry_command(job_id, agent, stage):
+    """The manual `job retry` command for a stalled session; guidance only."""
+    if stage == "review" and agent.startswith("reviewer-"):
+        target = agent[len("reviewer-"):]
+        return f"factory/bin/job retry {job_id} review --target {target} '{WATCHDOG_REASON}'"
+    return f"factory/bin/job retry {job_id} {stage} '{WATCHDOG_REASON}'"
+
+
+def find_stalled_sessions(idle_minutes, current_epoch=None, snapshot=None):
+    """Suspected stalled sessions among spawn's launch records.
+
+    Strictly read-only: it never takes the job transition lock, signals a
+    process, writes job state, invokes a retry, or calls GitHub. A record is
+    reported only when it belongs to the job's current running stage and
+    round, the idle time (from the later of the session start and the newest
+    transcript mtime) reaches the threshold, and ps still sees the same
+    process alive with CPU at or below the limit. Exited, zombie, reused or
+    unverifiable PIDs, and missing or malformed records, are skipped without
+    hiding any other valid session.
+    """
+    if current_epoch is None:
+        current_epoch = time.time()
+    if snapshot is None:
+        snapshot = ps_snapshot
+    threshold = idle_minutes * 60
+    suspects = []
+    if not JOBS.is_dir():
+        return suspects
+    for entry in sorted(JOBS.iterdir()):
+        job_path = entry / "job.json"
+        if not job_path.is_file():
+            continue
+        try:
+            job = json.loads(job_path.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(job, dict) or job.get("stage") in TERMINAL | WAITING:
+            continue
+        transcripts = newest_transcript_mtime(entry.name)
+        for path, record in runtime_records(entry.name):
+            validated = valid_watchdog_record(record)
+            if validated is None:
+                continue
+            agent, pid, round_number, stage, process_start, started = validated
+            if stage != job.get("stage") or round_number != job.get("round"):
+                continue
+            observed = snapshot(pid)
+            if observed is None:
+                continue
+            stat, cpu, os_start = observed
+            if "Z" in stat or os_start != process_start or cpu > WATCHDOG_CPU_LIMIT:
+                continue
+            idle_base = started if transcripts is None else max(started, transcripts)
+            idle = current_epoch - idle_base
+            if idle < threshold:
+                continue
+            suspects.append({
+                "job": entry.name,
+                "agent": agent,
+                "pid": pid,
+                "stage": stage,
+                "round": round_number,
+                "idle_minutes": idle / 60,
+                "cpu": cpu,
+                "retry_command": watchdog_retry_command(entry.name, agent, stage),
+            })
+    return suspects
+
+
+def parse_idle_minutes(value):
+    try:
+        minutes = int(value)
+    except (TypeError, ValueError):
+        die(f"--idle-minutes must be a positive whole number of minutes, got {value!r}\n{WATCHDOG_USAGE}")
+    if minutes < 1:
+        die(f"--idle-minutes must be a positive whole number of minutes, got {value!r}\n{WATCHDOG_USAGE}")
+    return minutes
+
+
+def cmd_watchdog_args(args):
+    rest = list(args)
+    idle_minutes = DEFAULT_IDLE_MINUTES
+    if rest and rest[0] == "--idle-minutes":
+        if len(rest) != 2:
+            die(WATCHDOG_USAGE)
+        idle_minutes = parse_idle_minutes(rest[1])
+        rest = rest[2:]
+    if rest:
+        die(WATCHDOG_USAGE)
+    suspects = find_stalled_sessions(idle_minutes)
+    print_watchdog_report(suspects, idle_minutes)
+
+
+def print_watchdog_report(suspects, idle_minutes):
+    if not suspects:
+        print(f"WATCHDOG: no stalled sessions (idle threshold {idle_minutes}m)")
+        return
+    print(f"WATCHDOG: {len(suspects)} suspected stall(s) at or above {idle_minutes}m idle")
+    for suspect in suspects:
+        print(f"STALL: {suspect['job']} agent={suspect['agent']} pid={suspect['pid']} "
+              f"stage={suspect['stage']} round={suspect['round']} "
+              f"idle={suspect['idle_minutes']:.0f}m cpu={suspect['cpu']:.1f}%")
+        print(f"  Confirm the original attempt has stopped and the job is still in the "
+              f"{suspect['stage']} stage before retrying:")
+        print(f"  {suspect['retry_command']}")
+
+
 # ---- Issue dependencies -----------------------------------------------------
 
 
@@ -2009,6 +2227,22 @@ def cmd_queue():
         print("\t".join(str(c) for c in row))
     for warning in budget_warnings(list(jobs.values())):
         print(warning)
+    print(gate_slots_status(), file=sys.stderr)
+
+
+def gate_slots_status():
+    """The local check-pool status line for `job queue` stderr.
+
+    It observes the pool without waiting for a slot and never changes job
+    admission; a policy the queue can't read or a pool it can't observe is
+    reported as unavailable instead.
+    """
+    try:
+        capacity = gate_slots.load_policy(FACTORY)
+        occupied = gate_slots.occupancy(FACTORY, capacity)
+    except (gate_slots.GatePolicyError, OSError) as e:
+        return f"GATE SLOTS: unavailable ({e})"
+    return f"GATE SLOTS: {occupied}/{capacity} in use (local)"
 
 
 def cmd_merge(job):
@@ -2445,6 +2679,8 @@ def main(argv):
             cmd_execution(sync(resolve(args[0])), args[1])
         elif cmd == "watch" and len(args) == 1:
             cmd_watch(args[0])
+        elif cmd == "watchdog":
+            cmd_watchdog_args(args)
         elif cmd == "teleport" and len(args) == 2 and args[1] == "poll":
             job = sync_and_publish(resolve(args[0]))
             state = job.get("teleport", {}).get("state", "off")

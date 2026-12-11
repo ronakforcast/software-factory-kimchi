@@ -142,6 +142,60 @@ failed fast check. PR evidence still flows through the build's
 `## Screenshots` section via `factory/bin/pr-body` (committed or absolute-URL
 images); the PR-body generator itself is unchanged.
 
+### Local gate slots and the session watchdog
+
+Local gate runs share a small slot pool so a full queue can't thrash the
+machine. The optional main-checkout `factory/gate.json` sets the capacity:
+
+```json
+{ "gate_slots": 2 }
+```
+
+`gate_slots` is a positive integer and defaults to 2 when the file or key is
+absent. `factory/bin/gate` takes one advisory `fcntl.flock` slot under
+`factory/.locks/` before every local checks run (the fast tier and the
+release tier, including `--merge`), waits while the pool is full, and
+releases the slot on every outcome. Lock-file existence never signals
+occupancy; remote workspaces never touch the pool. A malformed policy or an
+acquisition error fails a local gate as an execution error (exit 2) before
+checks launch. Change the capacity while no local gates are running so all
+invocations agree on the same pool size.
+
+Local checks also get conservative parallelism defaults —
+`PYTEST_XDIST_AUTO_NUM_WORKERS`, `CARGO_BUILD_JOBS` and
+`CMAKE_BUILD_PARALLEL_LEVEL` at `min(max(cpu_count // 3, 2), 12)` — but only
+for variables the operator hasn't set, including explicitly empty ones. The
+remote runner doesn't pass the host's check environment through.
+
+`factory/bin/job queue` prints `GATE SLOTS: <occupied>/<capacity> in use
+(local)` on stderr, or `GATE SLOTS: unavailable (<diagnostic>)` when the
+policy or the pool can't be observed. It counts held locks, never leftover
+files or waiters, measures without waiting for a slot, and never changes job
+admission: the action rows, hold reasons and budget warnings stay on stdout
+regardless of occupancy.
+
+`factory/bin/spawn` writes one launch record per running Kimchi child to
+`factory/jobs/<job-id>/runtime/` — agent, child PID, start time, stage and
+round, and the OS process start that later proves the PID still refers to
+the same attempt. Records hold no prompts, command lines or environment
+values, and concurrent launches never overwrite each other.
+
+`factory/bin/job watchdog [--idle-minutes N]` is a read-only report of
+suspected stalled sessions; the default threshold is 15 minutes and only
+positive whole minutes are accepted. For a record in the job's current
+running stage and round it measures idle time from the later of the session
+start and the newest `sessions/**/*.jsonl` mtime (the start time alone when
+there are no transcripts), and reports only when the same process is still
+alive with observed CPU at or below 1%. Exited, zombie, reused or
+unverifiable PIDs, and missing or malformed records, are skipped without
+hiding other sessions. Each alert carries the job, agent, PID, idle time,
+observed CPU and a manual retry command — `factory/bin/job retry <job>
+build '<reason>'` for a builder, `factory/bin/job retry <job> review
+--target code '<reason>'` for `reviewer-code` — and tells you to confirm the
+original attempt has stopped and the job is still in that stage before you
+run it. The watchdog never kills a process, retries, writes job state or
+calls GitHub; reporting is separate from the automatic execution retries.
+
 ### MCP tool integration
 
 `factory/mcp.json` is a separate, disabled-by-default launch policy because
@@ -496,6 +550,7 @@ factory/
   retries.json                per-stage execution-error budgets and exponential backoff
   rollback.json               positive inclusive post-merge monitoring window
   budget.json                 opt-in per-job, UTC daily and ISO-weekly cost limits
+  gate.json                   optional local gate-slot pool capacity (default 2)
   models.json                 pipeline default (auto) and per-agent model overrides
   checks.sh                   your repo's checks (add your commands here)
   release-checks.sh           slow E2E/agentic checks for UI jobs (after checks.sh passes)
@@ -511,6 +566,10 @@ factory/
   tests/test_workspace.py     offline workspace lifecycle and security tests
   tests/test_brain.py         offline brain injection, write-gate, and freshness tests
   tests/test_rollback.py      offline rollback filters, attribution, recovery, and wiring
+  tests/test_gate_slots.py    offline gate-slot policy, occupancy, and acquire tests
+  tests/test_watchdog.py      offline session-watchdog threshold and false-positive tests
+  tests/test_queue_gate_slots.py
+                              offline queue gate-slot accounting tests
   bin/workspace.py            Kimchi API, source transport, remote PTY, and cleanup
   bin/rollback                idempotent human-reviewed revert PR automation
   bin/spawn                   runs each factory agent as a headless Kimchi session
@@ -521,6 +580,7 @@ factory/
   bin/job                     the only writer of job.json; refuses illegal moves; merges
   bin/ferment                 literal-argv one-shot Ferment launcher for complex builds
   bin/gate                    reconstructs the job tree remotely → round-N/checks.md
+  bin/gate_slots.py           shared local gate-slot pool policy, occupancy, and flock slots
   bin/route                   reviewers plus optional size/execution classification
   bin/reviewer_routing.py     glob rules, path selection and routing reasons (no state writes)
   bin/benchmark               replay completed jobs with candidate model pairs
