@@ -106,6 +106,53 @@ Open `http://localhost:8000/alpha/factory/dashboard.html`. The browser refreshes
 
 The registry is optional. If `factory/repos.json` is absent, the dashboard reads only its existing relative `jobs/` directory and keeps the single-repository card appearance without repository labels. When a registry is present it is authoritative, so include the current checkout explicitly.
 
+## Remote Workspace gates
+
+The gate is **remote-only**: `factory/bin/gate` uses `factory/bin/workspace.py`
+to reconcile the `factory-ci` template, create one isolated [Kimchi Remote
+Workspace](https://docs.kimchi.dev/docs/coding-workspaces-api.md), reconstruct
+the exact job tree from the configured base plus a binary patch, verify its Git
+tree, and run the main checkout's `factory/checks.sh`. Provisioning, cloning,
+patching, tree-verification, execution, and cleanup failures fail the gate;
+there is no local-check fallback.
+
+Install the host dependency and configure the three required environment
+variables:
+
+```bash
+python3 -m pip install -r factory/requirements.txt
+export KIMCHI_API_KEY=<workspace-management-api-key>
+export KIMCHI_ORG_ID=<organization-id>
+export KIMCHI_GITHUB_TOKEN_SECRET_ID=<pre-created-kimchi-secret-uuid>
+```
+
+Pre-create that Kimchi secret with a read-capable GitHub token. The API identity
+needs the organization **Owner** or **Member** permissions for workspaces. The
+secret mapping injects its value into the remote workspace as `GITHUB_TOKEN`;
+the gate never copies the host's `GITHUB_TOKEN` or sends its Kimchi API key to
+the workspace. The US API endpoint is
+`https://api.cast.ai/ai-optimizer/v1beta`.
+
+`factory/workspace.json` requests 2 CPU, 4 GiB memory, and 20 GiB storage. Its
+deny-by-default egress policy allows exactly `github.com:443`,
+`registry.npmjs.org:443`, `pypi.org:443`, and
+`files.pythonhosted.org:443`; customize this allowlist there if checks require
+other registries. The default remains CPU-only. Opt in to one GPU with
+`KIMCHI_CI_GPU=1` (`0` disables it); the selected organization and cluster must
+support the workspace `resources.gpu` field.
+
+The reusable template remains in place. Each created workspace is automatically
+deleted after success or failure. A cleanup failure turns an otherwise passing
+gate into a failure, while an existing check failure remains the primary
+result. Gate logs retain only sanitized diagnostics and non-sensitive workspace
+and deletion metadata.
+
+Run the offline tests (no credentials or network required):
+
+```bash
+python3 -m unittest discover -s factory/tests -v
+```
+
 ## Commands
 
 | Command | What it does |
@@ -196,6 +243,10 @@ factory/
   config.json                # Settings
   retries.json               # Execution retry budgets and backoff
   checks.sh                  # Your test/lint/build commands
+  workspace.json             # Resources, registry egress, and secret reference
+  requirements.txt           # Pinned synchronous WebSocket client
+  tests/test_workspace.py    # Offline workspace lifecycle/security tests
+  bin/workspace.py           # Remote API, transport, execution, and cleanup
   bin/job, gate, route       # Pipeline scripts
 ```
 

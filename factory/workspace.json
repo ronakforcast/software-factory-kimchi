@@ -1,0 +1,25 @@
+{
+  "name": "factory-ci",
+  "description": "Isolated software-factory gate checks",
+  "spec": {
+    "resources": {
+      "cpu": "2000m",
+      "memory": "4Gi",
+      "pvcSize": "20Gi"
+    },
+    "dependencies": ["python@3.12", "node@22"],
+    "egressPolicy": {
+      "denyByDefault": true,
+      "allowed": [
+        "github.com:443",
+        "registry.npmjs.org:443",
+        "pypi.org:443",
+        "files.pythonhosted.org:443"
+      ]
+    },
+    "initScript": "set -eu\nmkdir -p /tmp/factory-ci\n",
+    "secretMappings": {
+      "GITHUB_TOKEN": "${KIMCHI_GITHUB_TOKEN_SECRET_ID}"
+    }
+  }
+}
