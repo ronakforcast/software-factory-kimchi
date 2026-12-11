@@ -33,7 +33,7 @@ def run_gh(args):
     return result.stdout.strip()
 
 def get_project_items():
-    """Get all items in the project with their issue numbers."""
+    """Get project items keyed by issue number and pull-request number."""
     query = '''
     query {
       user(login: "%s") {
@@ -42,7 +42,9 @@ def get_project_items():
             nodes {
               id
               content {
+                __typename
                 ... on Issue { number }
+                ... on PullRequest { number }
               }
             }
           }
@@ -50,17 +52,23 @@ def get_project_items():
       }
     }
     ''' % (PROJECT_OWNER, PROJECT_NUMBER)
-    
+
     result = run_gh(["api", "graphql", "-f", f"query={query}"])
     if not result:
-        return {}
-    
+        return {}, {}
+
     data = json.loads(result)
-    items = {}
+    issues, prs = {}, {}
     for node in data["data"]["user"]["projectV2"]["items"]["nodes"]:
-        if node.get("content") and node["content"].get("number"):
-            items[node["content"]["number"]] = node["id"]
-    return items
+        content = node.get("content") or {}
+        number = content.get("number")
+        if not number:
+            continue
+        if content.get("__typename") == "PullRequest":
+            prs[number] = node["id"]
+        else:
+            issues[number] = node["id"]
+    return issues, prs
 
 def update_status(item_id, status_option_id):
     """Update a project item's status."""
@@ -142,7 +150,7 @@ def sync_job(job_id):
         print(f"Unknown stage: {stage}", file=sys.stderr)
         return False
 
-    items = get_project_items()
+    items, prs = get_project_items()
     item_id = items.get(issue)
 
     if not item_id:
@@ -150,6 +158,9 @@ def sync_job(job_id):
         return False
 
     update_status(item_id, status_id)
+    if job.get("pr") and prs.get(job["pr"]):
+        update_status(prs[job["pr"]], status_id)
+        print(f"PR #{job['pr']} → {stage}")
 
     # Close rejected issues so Done status is accurate
     if stage == "rejected":
@@ -169,8 +180,8 @@ def sync_all():
         print("No jobs directory")
         return
     
-    items = get_project_items()
-    
+    items, prs = get_project_items()
+
     for job_id in os.listdir(jobs_dir):
         job_path = os.path.join(jobs_dir, job_id, "job.json")
         if not os.path.exists(job_path):
@@ -191,6 +202,9 @@ def sync_all():
             continue
         
         update_status(item_id, status_id)
+        if job.get("pr") and prs.get(job["pr"]):
+            update_status(prs[job["pr"]], status_id)
+            print(f"PR #{job['pr']} → {stage}")
 
         # Close rejected issues so Done status is accurate
         if stage == "rejected":
