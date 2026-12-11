@@ -37,7 +37,7 @@ class RetryTests(unittest.TestCase):
         mock.patch.object(job_script, "gh").start()
         self.publish_cost = job_script.publish_cost
         mock.patch.object(job_script, "publish_cost").start()
-        mock.patch.object(job_script, "cost_usd", return_value=0.0).start()
+        mock.patch.object(job_script, "transcript_usage", return_value=(0.0, 0)).start()
 
     def tearDown(self):
         self.temp.cleanup()
