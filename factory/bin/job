@@ -8,6 +8,7 @@ orchestrator never improvises them.
 
 Usage:
   job queue                      what /factory run should do with each labeled issue
+  job prioritize                 score open factory issues into the local priority cache
   job create <issue>             new job for an open `factory` issue; prints the job id
   job advance <job> <stage>      move a job to <stage>, or refuse
   job verify <job> <stage> [--target <name>]
@@ -38,6 +39,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
@@ -54,6 +56,7 @@ TELEPORT_CONFIG = FACTORY / "teleport.json"
 sys.path.insert(0, str(BIN))
 sys.path.insert(0, str(FACTORY))
 import workspace  # noqa: E402
+import priorities  # noqa: E402
 import reviewer_routing  # noqa: E402
 from scorers import scoring  # noqa: E402
 
@@ -1828,8 +1831,10 @@ def cmd_create(number):
     numbers = [int(p.name.split("-")[0]) for p in JOBS.iterdir() if p.name[:3].isdigit()]
     job_id = f"{max(numbers, default=0) + 1:03d}-{slugify(issue['title'])}"
     job_dir(job_id).mkdir()
+    rank, source = priorities.resolve_manual(issue)
     job = {
         "id": job_id, "issue": issue["number"], "title": issue["title"], "issue_url": issue["url"],
+        "priority": {"rank": rank, "source": source},
         "pr": None, "pr_url": None,
         "branch": f"factory/{job_id}",
         "worktree": str(REPO / ".worktrees" / job_id),
@@ -1844,6 +1849,70 @@ def cmd_create(number):
     write_issue_md(job)
     save(job)
     print(job_id)
+
+
+def list_factory_issues():
+    return gh_json("issue", "list", "--label", LABELS["queue"], "--state", "open",
+                   "--limit", "200", "--json", "number,title,body,labels,createdAt")
+
+
+def load_priority_scores(numbers):
+    try:
+        text = (FACTORY / "priority-cache.json").read_text()
+    except (OSError, UnicodeError):
+        return {}
+    return priorities.cached_scores(text, numbers)
+
+
+def cmd_prioritize(runner=None):
+    """Score one bounded batch and atomically replace the cache only on success."""
+    runner = runner or subprocess.run
+    temporary = None
+    try:
+        issues = list_factory_issues()
+        if not isinstance(issues, list) or any(
+                not isinstance(issue, dict) or type(issue.get("number")) is not int
+                or issue["number"] <= 0 for issue in issues):
+            raise ValueError("GitHub returned invalid issue data")
+        numbers = [issue["number"] for issue in issues]
+        if len(set(numbers)) != len(numbers):
+            raise ValueError("GitHub returned duplicate issues")
+        roadmap = (FACTORY / "priorities.md").read_text()
+        config = json.loads((FACTORY / "execution-routing.json").read_text())
+        model = config["execution_routing"]["classifier_model"]
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("classifier_model must be a non-empty string")
+        prompt = priorities.classifier_prompt(issues, roadmap)
+        sessions = (FACTORY / "prioritize-sessions").resolve()
+        sessions.mkdir(parents=True, exist_ok=True)
+        command = ["kimchi", "-p", prompt, "--plan", "--no-approve", "--model", model,
+                   "--session-dir", str(sessions)]
+        try:
+            result = runner(command, cwd=REPO, capture_output=True, text=True,
+                            timeout=120, check=False)
+        except subprocess.TimeoutExpired as error:
+            raise ValueError("classifier timed out after 120 seconds") from error
+        if result.returncode != 0:
+            raise ValueError(f"classifier exited {result.returncode}")
+        scores = priorities.parse_classifier_response(result.stdout, numbers)
+        cache = FACTORY / "priority-cache.json"
+        fd, temporary = tempfile.mkstemp(prefix=".priority-cache.", suffix=".tmp", dir=FACTORY)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(scores, stream, indent=2, ensure_ascii=False)
+            stream.write("\n")
+        os.replace(temporary, cache)
+        temporary = None
+    except (ExecutionError, OSError, UnicodeError, ValueError, KeyError, TypeError,
+            RecursionError) as error:
+        message = " ".join(f"prioritize: {error}".split())[:240]
+        raise Refused(message) from error
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+    print(f"{cache}: scored {len(scores)} issues")
 
 
 def cmd_queue():
@@ -1861,51 +1930,59 @@ def cmd_queue():
             sync(j)
             stop_over_budget(j)
             save(j)
-    issues = gh_json("issue", "list", "--label", LABELS["queue"], "--state", "open",
-                     "--limit", "200", "--json", "number,title,body")
+    issues = list_factory_issues()
     dependencies = DependencyEvaluator(issues, jobs)
     open_numbers = {i["number"] for i in issues}
-    running_rows, replied_rows, new_rows, other_rows = [], [], [], []
+    scores = load_priority_scores(open_numbers)
+    running_rows, replied_rows, new_issues, other_rows = [], [], [], []
     for issue in sorted(issues, key=lambda i: i["number"]):
         n = issue["number"]
         j = jobs.get(n)
         if not j:
             hold = dependencies.hold_note(issue)
             if hold:
-                other_rows.append(("hold", n, "-", "-", hold))
+                other_rows.append(("hold", n, "-", "-", "-", hold))
             else:
-                new_rows.append(("new", n, "-", "-", issue["title"]))
+                new_issues.append(issue)
         elif j["stage"] == "needs-info":
             if replied_since_question(fetch_issue(n)):
-                replied_rows.append(("resume", n, j["id"], j["stage"], "author replied"))
+                replied_rows.append(("resume", n, j["id"], j["stage"], "-", "author replied"))
             else:
-                other_rows.append(("wait", n, j["id"], j["stage"], "waiting for the author"))
+                other_rows.append(("wait", n, j["id"], j["stage"], "-", "waiting for the author"))
         elif j["stage"] == "needs-human":
-            other_rows.append(("wait", n, j["id"], j["stage"], f"merge PR #{j['pr']}, or give feedback"
+            other_rows.append(("wait", n, j["id"], j["stage"], "-", f"merge PR #{j['pr']}, or give feedback"
                                if j["pr"] else "give feedback"))
         elif j["stage"] == "rejected":
-            other_rows.append(("skip", n, j["id"], j["stage"], f"rejected; delete factory/jobs/{j['id']} to retry"))
+            other_rows.append(("skip", n, j["id"], j["stage"], "-", f"rejected; delete factory/jobs/{j['id']} to retry"))
         elif j["stage"] == "merged":
-            other_rows.append(("skip", n, j["id"], j["stage"], "merged"))
+            other_rows.append(("skip", n, j["id"], j["stage"], "-", "merged"))
         elif j["stage"] == "no-change":
-            other_rows.append(("skip", n, j["id"], j["stage"], "no change needed"))
+            other_rows.append(("skip", n, j["id"], j["stage"], "-", "no change needed"))
         else:
-            running_rows.append(("resume", n, j["id"], j["stage"], f"round {j['round']}"))
+            running_rows.append(("resume", n, j["id"], j["stage"], "-", f"round {j['round']}"))
     for n, j in sorted(jobs.items()):
         if n not in open_numbers and j["stage"] not in TERMINAL | WAITING:
-            other_rows.append(("skip", n, j["id"], j["stage"], f"issue is closed or no longer labeled {LABELS['queue']}"))
+            other_rows.append(("skip", n, j["id"], j["stage"], "-", f"issue is closed or no longer labeled {LABELS['queue']}"))
+    new_rows = []
+    for issue in sorted(new_issues, key=lambda item: priorities.queue_key(item, scores)):
+        rank, source = priorities.resolve_manual(issue)
+        entry = scores.get(str(issue["number"]))
+        reason = priorities.queue_reason(rank, source, entry)
+        title = " ".join(issue["title"].split())
+        new_rows.append(("new", issue["number"], "-", "-", priorities.priority_cell(rank, entry),
+                         f"{title} — {reason}"))
     # Jobs already in a running stage hold a slot whether or not an agent is on them.
     slots = CONCURRENCY - len(running(jobs.values()))
     rows = list(running_rows)
     exhausted = factory_exhaustion(list(jobs.values()))
     for row in replied_rows + new_rows:
         if exhausted:
-            rows.append(("hold",) + row[1:4] + (exhaustion_note(exhausted),))
+            rows.append(("hold",) + row[1:4] + ("-", exhaustion_note(exhausted)))
         elif slots > 0:
             rows.append(row)
             slots -= 1
         else:
-            rows.append(("hold",) + row[1:4] + (f"concurrency {CONCURRENCY} reached",))
+            rows.append(("hold",) + row[1:4] + ("-", f"concurrency {CONCURRENCY} reached"))
     for row in rows + other_rows:
         print("\t".join(str(c) for c in row))
     for warning in budget_warnings(list(jobs.values())):
@@ -2266,7 +2343,8 @@ def scores_cell(job_id):
 
 def cmd_summary(args):
     jobs = [resolve(a) for a in args] if args else all_jobs()
-    rows = [("job", "issue", "stage", "round", "pr", "cost", "time", "build",
+    scores = load_priority_scores(j["issue"] for j in jobs)
+    rows = [("job", "issue", "stage", "priority", "round", "pr", "cost", "time", "build",
              "size", "execution", "fallback", "scores")]
     for j in jobs:
         sync(j)  # for display only; the orchestrator owns the saved state
@@ -2275,7 +2353,12 @@ def cmd_summary(args):
         requested = execution.get("requested")
         actual = execution.get("actual")
         route = f"{requested}→{actual}" if requested and actual else "-"
-        rows.append((j["id"], f"#{j['issue']}", j["stage"], str(j["round"]),
+        saved_priority = j.get("priority")
+        rank = saved_priority.get("rank") if isinstance(saved_priority, dict) else None
+        if type(rank) is not int or rank not in range(4):
+            rank = None
+        priority = priorities.priority_cell(rank, scores.get(str(j["issue"])))
+        rows.append((j["id"], f"#{j['issue']}", j["stage"], priority, str(j["round"]),
                      f"#{j['pr']}" if j["pr"] else "-", f"${j['cost_usd']:.2f}", elapsed(j),
                      build_duration(j), size, route, execution.get("fallback_reason") or "-",
                      scores_cell(j["id"])))
@@ -2299,6 +2382,8 @@ def main(argv):
     try:
         if cmd == "queue" and not args:
             cmd_queue()
+        elif cmd == "prioritize" and not args:
+            cmd_prioritize()
         elif cmd == "create" and len(args) == 1 and args[0].isdigit():
             cmd_create(args[0])
         elif cmd == "advance" and len(args) == 2:

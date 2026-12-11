@@ -1,6 +1,8 @@
 # Software Factory runtime state
 /factory/jobs/
 /factory/metrics.json
+/factory/priority-cache.json
+/factory/prioritize-sessions/
 /.worktrees/
 /.kimchi/ferments/
 

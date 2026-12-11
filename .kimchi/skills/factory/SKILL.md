@@ -147,6 +147,25 @@ or credentials, and never scan legacy global transcripts for this metric. This
 is usage telemetry only: no rate limiting, success/latency metrics, dashboards,
 or built-in Jira/Slack/Confluence connectors.
 
+## Queue priority
+
+Eligible new issues sort by manual priority, cached model score descending,
+oldest creation time and issue number. Manual priority is the most urgent
+case-insensitive `priority:p0`..`p3` label; absent a label, a `Priority: P0`..
+`P3` body line applies, and missing priority defaults to `p2`. Dependencies
+always win; running and replied-needs-info rows keep their previous order.
+Missing or invalid cache data falls back to manual priority then age; missing
+creation times fall back to issue number.
+
+The operator edits `factory/priorities.md` and explicitly runs
+`factory/bin/job prioritize` when fresh model scores are wanted. It makes one
+plan-only classifier call and atomically writes the gitignored
+`factory/priority-cache.json`, with sessions under the ignored
+`factory/prioritize-sessions/`. It does not mutate GitHub; failure leaves the
+previous cache unchanged. `/factory run` never calls `job prioritize`, and
+`job queue` reads only the local cache, never invoking or waiting for the model.
+Summary uses the manual priority saved at job creation and locally cached score.
+
 ## Cost budgets
 
 `factory/budget.json` is separate from `config.json`. The shipped file disables
@@ -573,7 +592,9 @@ then moves the job to `merged`; stop any agents still running for it.
 
 ## /factory run
 
-1. Run `factory/bin/job queue`. Each line is `action  issue  job  stage  note`:
+1. Run `factory/bin/job queue`. Each tab-separated line is
+   `action  issue  job  stage  priority  note`. Priority and reason text are
+   status, never an action to read or parse. The action is one of:
    `resume` (pick it up from its stage), `new` (no job yet), `hold` (no free
    slot, unmet dependencies, a circular dependency, or an exhausted budget),
    `wait` (needs the author or you) or `skip`. The script enforces

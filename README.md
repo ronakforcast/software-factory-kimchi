@@ -64,6 +64,34 @@ catch them. This is design intent, not an enforced guarantee: `auto`,
 configured baselines and overrides keep their current meanings, and no
 routing rule checks that the chosen families actually differ.
 
+## Queue priority
+
+`factory/bin/job queue` orders eligible new issues by manual priority, cached
+model score (higher first), oldest creation time, then issue number. Labels
+`priority:p0` through `priority:p3` are case-insensitive and override a
+`Priority: P0` through `Priority: P3` body line; the most urgent label wins.
+Unspecified priority is `p2` (normal). Dependency holds always win, and
+running and replied-needs-info jobs retain their existing precedence.
+
+The operator maintains `factory/priorities.md` as product ranking context and
+can explicitly run `factory/bin/job prioritize` to score all open `factory`
+issues. It makes one plan-only classifier call using the model in
+`factory/execution-routing.json`; issue data is untrusted, bodies are bounded,
+and no GitHub labels or issues are changed. Successful results atomically
+replace the gitignored `factory/priority-cache.json`; transcripts go to the
+ignored `factory/prioritize-sessions/`. Failed scoring leaves the old cache
+untouched. There is no scheduler or cache expiry; rerun the command for fresh
+scores. `/factory run` never calls it, and `job queue` never waits for a model:
+missing, malformed or partially invalid cache data falls back to manual
+priority and age, with issue number as the final tie-break. Missing creation
+timestamps sort after known timestamps and use issue number amongst themselves.
+
+Queue action rows have six tab-separated fields:
+`action issue job stage priority note`. The priority cell and the note's short
+reason are status, not actions. `job summary` displays locally cached scores
+with the manual priority recorded at job creation; old jobs lack that manual
+snapshot and later label changes do not rewrite it.
+
 ## Automatic PR descriptions
 
 Every ordinary and Ferment build writes its current `build.md`, then runs the
@@ -525,6 +553,7 @@ python3 -m unittest discover -s factory/tests -v
 | `/factory run` | Process all queued `factory` issues |
 | `/factory run 5` | Process issue #5 specifically |
 | `/factory <feedback>` | Give feedback on current job |
+| `factory/bin/job prioritize` | Explicitly refresh the local impact-score cache |
 
 ## GitHub Board
 
