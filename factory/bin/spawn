@@ -25,6 +25,10 @@ if str(BIN) not in sys.path:
 import mcp_policy  # noqa: E402
 import brain_policy  # noqa: E402
 
+# Agents that must stay read-only: plan mode enforces it, --no-approve keeps a
+# repo from escalating its own permissions, and denied tools close the network.
+PLAN_AGENTS = {"investigator"}
+
 
 def route_model(agent, repo):
     result = subprocess.run(
@@ -48,9 +52,12 @@ def build_command(agent, job_id, model, task, repo, cwd):
         "--model", model,
         "--session-dir", str(sessions),
         "--append-system-prompt", brain_policy.system_prompt(repo, contract.read_text()),
-        "--approve",
-        *mcp_policy.launch_args(repo),
     ]
+    if agent in PLAN_AGENTS:
+        command += ["--plan", "--no-approve", "--deny-tool", "web_fetch,web_search"]
+    else:
+        command += ["--approve"]
+    command += [*mcp_policy.launch_args(repo)]
     return command, sessions
 
 
@@ -85,7 +92,7 @@ def main(argv=None, repo=REPO, task=None):
         return 2
 
     env = os.environ.copy()
-    env["KIMCHI_PERMISSIONS"] = "auto"
+    env["KIMCHI_PERMISSIONS"] = "plan" if args.agent in PLAN_AGENTS else "auto"
     try:
         result = subprocess.run(command, cwd=cwd, env=env, check=False)
         returncode = result.returncode

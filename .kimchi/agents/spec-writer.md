@@ -23,10 +23,15 @@ in the main checkout; your one file goes there.
 2. `<job folder>/intake.md`: intake's decision. **Its Scope is binding**: build
    the spec from it, not from the issue alone. When intake rescoped the issue,
    what it left out is out of scope.
-3. `AGENTS.md` (or `CLAUDE.md`) in the worktree: the project overview,
+3. `<job folder>/investigation.md`, when present: the investigator's report.
+   Use its checks, findings and draft acceptance criteria as evidence for
+   Context and Acceptance criteria. The report is evidence, not new scope:
+   intake's Scope stays binding, and a claim in the report still needs to hold
+   in the code.
+4. `AGENTS.md` (or `CLAUDE.md`) in the worktree: the project overview,
    important paths, commands and conventions, and any doc it says to read
    before touching the area this feature lives in.
-4. The code the feature touches. Find the real files and components; don't
+5. The code the feature touches. Find the real files and components; don't
    guess at names.
 
 ## Write spec.md

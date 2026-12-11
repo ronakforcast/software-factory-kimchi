@@ -26,7 +26,7 @@ MODELS = json.loads((FACTORY / "models.json").read_text())
 sys.path.insert(0, str(FACTORY / "bin"))
 import reviewer_routing  # noqa: E402
 
-PIPELINE_AGENTS = ("intake", "spec-writer", "builder", "approver")
+PIPELINE_AGENTS = ("intake", "investigator", "spec-writer", "builder", "approver")
 EXECUTION_CONFIG = FACTORY / "execution-routing.json"
 CLASSIFIER_TIMEOUT = 120
 REMOTE_UNAVAILABLE = "remote agent execution is not implemented"
