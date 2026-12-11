@@ -21,15 +21,15 @@ tell the user; never work around it.
 ## The pipeline
 
 ```
-intake (fable)     → ACCEPT (scope possibly changed) | NEEDS-INFO | REJECT, posted as an issue comment
-route (script)     → reviewers + models from risk/surfaces via config.json
+intake (auto)      → ACCEPT (scope possibly changed) | NEEDS-INFO | REJECT, posted as an issue comment
+route (script)     → reviewers from risk/surfaces via config.json + models.json overrides
 worktree           → factory/<job-id> from origin/<base>
-spec-writer (opus) → spec.md
-builder (opus)     → ordinary Agent, or high-complexity Ferment one-shot
+spec-writer (auto) → spec.md
+builder (auto)     → ordinary Agent, or high-complexity Ferment one-shot
                      commits; the first push opens a draft PR "Closes #<n>"
 gate (script)      → checks.sh; FAIL → builder gets the log, no reviewers spawned
 reviewers (routed) → parallel, WAIT FOR ALL; CHANGES → builder → gate → reviewers
-approver (opus)    → APPROVE: sync origin/<base>, gate, gh pr merge
+approver (auto)   → APPROVE: sync origin/<base>, gate, gh pr merge
                      ESCALATE: PR ready, decision as PR comment, label factory:needs-human
 ```
 
@@ -38,6 +38,11 @@ build → gate → review pass. `factory/bin/job advance` sends the job to
 `needs-human` instead of another round when the last one fails. Execution
 retries in `factory/retries.json` are a separate budget and never consume a
 build round.
+
+`factory/models.json` defaults intake, spec-writer, builder and approver to
+`auto`; its `overrides` map accepts complete model IDs by agent name. Reviewer
+inclusion and baseline models remain driven by risk and surfaces in
+`factory/config.json`, with optional per-reviewer overrides in `models.json`.
 
 ## Files
 
@@ -49,6 +54,7 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/config.json                     concurrency, rounds, labels, routing, prices
 <repo>/factory/retries.json                    execution retry budgets and initial backoff
 <repo>/factory/budget.json                     optional per-job, daily and weekly cost limits
+<repo>/factory/models.json                     pipeline auto default and per-agent model overrides
 <repo>/factory/checks.sh                       the repo's checks; the gate runs it
 <repo>/factory/bin/job                         the only writer of job.json
 <repo>/factory/bin/ferment                     argv-safe high-complexity build launcher
@@ -121,14 +127,19 @@ launch uses Kimchi's absolute `--session-dir <repo>/factory/jobs/<job-id>/sessio
 option. The Ferment launcher supplies that same option itself. This also applies to
 resumed builders and every respawn after an orchestrator restart; create the directory
 first when resuming a pre-sessions job. Never ask agents to write progress files.
-Pass `model` from
-`job.json` `agents` for the reviewers, using the full Kimchi model identifier
-(e.g. `kimchi-dev/glm-5.3-flash`). For intake, spec-writer, builder and
-approver, pass the model from their agent definition:
-- intake: `kimchi-dev/ergo-1.0`
-- spec-writer: `kimchi-dev/kimi-k3.1-pro`
-- builder: `kimchi-dev/kimi-k3.1-pro`
-- approver: `kimchi-dev/kimi-k3.1-pro`
+
+For every new intake, spec-writer, builder and approver spawn, run
+`factory/bin/route model <agent>` and pass its output as `model`. This includes
+initial spawns, retries, and replacement spawns when resuming a job. `auto` is
+a valid explicit Agent model value; the committed default routes those four
+stages through it. Resuming an already-running builder does not resolve a new
+model.
+
+For reviewers, pass `model` from the saved `job.json` `agents.reviewers` map,
+using the full Kimchi model identifier (e.g. `kimchi-dev/glm-5.3-flash`). Keep
+using that saved map for retries and replacement reviewer spawns. The route
+flow selects reviewers and their baseline models from `config.json`, then
+applies any full-reviewer-name overrides from `models.json`.
 
 Each agent replies with one line; you are notified when it finishes, and you 
 advance that job then. While agents run, don't poll and don't wait: end your 

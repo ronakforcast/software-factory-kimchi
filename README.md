@@ -8,17 +8,17 @@ An AI-powered issue-to-PR pipeline. Label a GitHub issue with `factory`, run `/f
 GitHub Issue (labeled "factory")
        │
        ▼
-   ┌────────┐  ergo-1.0
+   ┌────────┐  auto
    │ Intake │────────────→ Accept/Reject/Needs-Info
    └────────┘
        │
        ▼
-   ┌────────┐  kimi-k3.1-pro
+   ┌────────┐  auto
    │  Spec  │────────────→ spec.md
    └────────┘
        │
        ▼
-   ┌────────┐  kimi-k3.1-pro
+   ┌────────┐  auto
    │ Build  │────────────→ Code + PR
    └────────┘
        │
@@ -28,18 +28,24 @@ GitHub Issue (labeled "factory")
    └────────┘
        │
        ▼
-   ┌────────┐  glm-5.3 / glm-5.3-flash
+   ┌────────┐  config.json risk/surface models
    │ Review │────────────→ Code/Security/UX/UI
    └────────┘
        │
        ▼
-   ┌────────┐  kimi-k3.1-pro
+   ┌────────┐  auto
    │Approve │────────────→ Merge or Escalate
    └────────┘
        │
        ▼
    Merged PR ✓
 ```
+
+Intake, spec writing, building and approval default to Kimchi's `auto` model.
+`factory/models.json` holds that default and an `overrides` map keyed by agent
+name for pinning a complete model ID. Reviewer selection and baseline models
+still come from risk and surfaces in `factory/config.json`; per-reviewer
+entries in `models.json` optionally override those baselines.
 
 ## Automatic execution retries
 
@@ -230,16 +236,19 @@ The GitHub Action needs a token with `project` scope:
 
 ## Models Used
 
-| Agent | Model | Purpose |
-|-------|-------|---------|
-| Intake | ergo-1.0 | Reasoning, scope decisions |
-| Spec Writer | kimi-k3.1-pro | Architecture, planning |
-| Builder | kimi-k3.1-pro | Implementation |
-| Code Reviewer | glm-5.3-flash | Fast code review |
-| Security Reviewer | glm-5.3 | Deep security analysis |
-| UX Reviewer | glm-5.3-flash | UX review |
-| UI Reviewer | glm-5.3-flash | UI review |
-| Approver | kimi-k3.1-pro | Final decision |
+| Agent | Model source | Purpose |
+|-------|--------------|---------|
+| Intake | `auto` (`models.json` default) | Reasoning, scope decisions |
+| Spec Writer | `auto` (`models.json` default) | Architecture, planning |
+| Builder | `auto` (`models.json` default) | Implementation |
+| Code Reviewer | `config.json` risk default | Fast code review |
+| Security Reviewer | `config.json` security default | Deep security analysis |
+| UX Reviewer | `config.json` UI-surface default | UX review |
+| UI Reviewer | `config.json` UI-surface default | UI review |
+| Approver | `auto` (`models.json` default) | Final decision |
+
+Any agent can instead use its complete model ID from `models.json` `overrides`.
+An override does not change which reviewers run.
 
 ## File Structure
 
@@ -252,6 +261,7 @@ The GitHub Action needs a token with `project` scope:
 factory/
   config.json                # Settings
   retries.json               # Execution retry budgets and backoff
+  models.json                # Pipeline auto default and per-agent overrides
   checks.sh                  # Your test/lint/build commands
   workspace.json             # Resources, registry egress, and secret reference
   requirements.txt           # Pinned synchronous WebSocket client

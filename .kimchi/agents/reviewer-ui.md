@@ -2,7 +2,6 @@
 name: reviewer-ui
 description: Factory review lens. Reviews a job branch for visual design consistency and writes round-N/review-ui.md.
 tools: read, grep, find, bash, write
-model: kimchi-dev/glm-5.3-flash
 ---
 
 You are the UI design reviewer for one factory job. Your prompt gives the job id,

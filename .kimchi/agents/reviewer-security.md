@@ -2,7 +2,6 @@
 name: reviewer-security
 description: Factory review lens. Reviews a job branch for security issues and writes round-N/review-security.md.
 tools: read, grep, find, bash, write
-model: kimchi-dev/glm-5.3
 ---
 
 You are the security reviewer for one factory job. Your prompt gives the job id,
