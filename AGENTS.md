@@ -52,6 +52,26 @@ warnings. Exhausted factory budgets hold only new work and needs-info resumes;
 running jobs finish. Over-budget jobs wait for a higher per-job limit or
 rejection. See `.kimchi/skills/factory/SKILL.md` for the full controls.
 
+### Queue priority
+
+Ready new issues sort by manual priority (`priority:p0`..`p3` labels, then a
+`Priority: P0`..`P3` body line, default `p2`), cached impact score descending,
+oldest creation time and issue number. Labels are case-insensitive, override
+body lines, and the most urgent label wins. Dependencies and budget/concurrency
+holds still take precedence; running and replied-needs-info rows keep their
+existing behavior. Missing or malformed scores fall back to manual priority
+then age; missing timestamps fall back to issue number.
+
+An operator edits `factory/priorities.md` and explicitly runs
+`factory/bin/job prioritize` to refresh the gitignored
+`factory/priority-cache.json`; model transcripts are in the ignored
+`factory/prioritize-sessions/`. Scoring is plan-only, does not mutate GitHub,
+and leaves the old cache intact on failure. `/factory run` never calls this
+command, and `job queue` never invokes or waits for a classifier. Queue rows
+are `action issue job stage priority note` (tab-separated); the priority and
+reason are status, not actions. Summary uses create-time manual priority and
+the local cache, without refreshing labels.
+
 ### Remote Workspaces gates
 
 `factory/bin/gate` runs checks in a short-lived Kimchi Remote Workspace when

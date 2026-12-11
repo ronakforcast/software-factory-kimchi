@@ -60,7 +60,8 @@ class BudgetTestCase(unittest.TestCase):
 
     def fake_gh_json(self, *args):
         if args[:2] == ("issue", "list"):
-            return self.issues
+            return [{"body": "", "labels": [], "createdAt": None, **issue}
+                    for issue in self.issues]
         if args[:2] == ("pr", "view") and "--json" in args and "isDraft" in args:
             return {"isDraft": False}
         if args[:2] == ("issue", "view"):
@@ -113,6 +114,10 @@ class BudgetTestCase(unittest.TestCase):
     def queue_output(self):
         error, stdout, stderr = self.invoke(["queue"])
         self.assertIsNone(error, stderr)
+        rows = [line.split("\t") for line in stdout.splitlines()
+                if not line.startswith("BUDGET WARNING:")]
+        self.assertTrue(all(len(row) == 6 for row in rows))
+        self.assertTrue(all(row[4] == "-" for row in rows if row[0] != "new"))
         return stdout
 
     def test_missing_file_and_shipped_defaults_disable_limits(self):
@@ -169,7 +174,7 @@ class BudgetTestCase(unittest.TestCase):
                 if not line.startswith("BUDGET WARNING:")]
         self.assertEqual(rows[0][:4], ["resume", "1", "001-example", "build"])
         self.assertEqual(rows[1][0], "hold")
-        self.assertIn("daily budget exhausted", rows[1][4])
+        self.assertIn("daily budget exhausted", rows[1][5])
 
     def test_weekly_exhaustion_blocks_needs_info_resume_but_running_advances(self):
         running = self.add_job("001-running", "spec", 10.0)
@@ -187,8 +192,8 @@ class BudgetTestCase(unittest.TestCase):
                 if not line.startswith("BUDGET WARNING:")]
         self.assertEqual(rows[0][0], "resume")
         self.assertEqual(rows[1][0], "hold")
-        self.assertIn("weekly budget exhausted", rows[1][4])
-        self.assertIn("2025-01-13T00:00:00Z", rows[1][4])
+        self.assertIn("weekly budget exhausted", rows[1][5])
+        self.assertIn("2025-01-13T00:00:00Z", rows[1][5])
 
         error, _, stderr = self.invoke(["advance", waiting["id"], "intake"])
         self.assertIsNotNone(error)
@@ -327,7 +332,7 @@ class BudgetTestCase(unittest.TestCase):
         with mock.patch.object(job_cli, "CONCURRENCY", 0):
             output = self.queue_output()
         self.assertNotIn("BUDGET WARNING:", output)
-        self.assertIn("hold\t9\t-\t-\tconcurrency 0 reached", output)
+        self.assertIn("hold\t9\t-\t-\t-\tconcurrency 0 reached", output)
         self.assertIn("resume\t1\t001-example\tbuild", output)
 
         ordinary = self.add_job("002-ordinary", "spec", 0.0, issue=2)
