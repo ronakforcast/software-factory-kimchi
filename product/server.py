@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from . import api, db
+from .engine import Engine
 
 
 HOST = "127.0.0.1"
@@ -24,11 +25,24 @@ class ProductServer(ThreadingHTTPServer):
     def __init__(self, port, db_path):
         self.db_path = Path(db_path).expanduser().resolve()
         db.initialize(self.db_path)
+        self.engine = None
         super().__init__((HOST, port), RequestHandler)
         hosts = (HOST, "localhost")
         self.allowed_hosts = {f"{host}:{self.server_port}" for host in hosts}
         if self.server_port == 80:
             self.allowed_hosts.update(hosts)
+
+    def start_engine(self, runs_root=None):
+        """Start the background run engine; its threads are daemons and never block exit."""
+        if self.engine is None:
+            self.engine = Engine(self.db_path, runs_root=runs_root)
+            self.engine.start()
+        return self.engine
+
+    def server_close(self):
+        if self.engine is not None:
+            self.engine.stop()
+        super().server_close()
 
 
 class RequestHandler(BaseHTTPRequestHandler):

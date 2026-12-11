@@ -43,6 +43,35 @@ The evals are intentionally not part of `factory/checks.sh`: `checks.sh` and
 is a human-approved follow-up. See `evals/README.md` for the case inventory
 and the failure taxonomy.
 
+### Product (`python3 -m product`)
+
+`product/` is the localhost control plane (`server.py`, `db.py`, `api.py`,
+`static/`) plus native run execution:
+
+- `product/kimchi.py` invokes headless Kimchi exactly as contracted
+  (`kimchi -p <task> --model <model> --session-dir <dir> --append-system-prompt
+  <repo>/.kimchi/agents/<agent>.md --approve`, cwd at the run worktree,
+  `KIMCHI_PERMISSIONS=auto`), resolves models via `factory/bin/route model
+  <agent>`, and extracts cost/tokens from session JSONL with the same usage
+  fields as `factory/bin/job`.
+- `product/engine.py` picks up queued runs with a daemon watcher thread and
+  executes each in its own daemon worker: stages run in order (agent,
+  deterministic, human) with an event per transition, artifacts persisted per
+  stage, approvals blocking via `db.decide_approval`, subprocesses terminated
+  on `db.cancel_run`, and `cost_usd`/`tokens_total` recorded on the run row.
+  The server starts the engine on launch (`ProductServer.start_engine`) and
+  stops it on close.
+- Run runtime data lives in gitignored `product/.runs/<run-id>/` with
+  `sessions/`, `artifacts/`, and a git worktree in `worktree/` on branch
+  `kimchi-factory/<run-id>` created from the project's `repo_path`;
+  `product/factory.db` is the gitignored SQLite database.
+- Offline tests (mocked subprocesses, temp git repos, sample JSONL fixtures;
+  no network, no real `kimchi` binary):
+
+```bash
+python3 -m unittest discover -s product/tests -v
+```
+
 ## Software Factory
 
 `/factory run` builds every open GitHub issue labeled `factory` through
@@ -265,17 +294,30 @@ it. Regenerate every registered checkout separately. Checkout registrations use
 healthy jobs. Multi-source rates and means are recomputed after summing raw
 counts and totals, not averaged across repositories.
 
-Outcome trends use valid terminal `ended` ISO weeks; cost, intervention, and
-round trends use valid `started` cohorts. Cost is API-equivalent cumulative USD,
-partial for active/waiting jobs, not spend within a week or infrastructure
-spend. Intervention is observed evidence through generation, not eventual
-lifetime probability. Rounds are current/final recorded values, not completed
-reviews. Missing fields have independent exclusions, undefined rates/means are
-null, and no historical buckets or stage/model history are invented.
+Outcome trends use valid terminal `ended` ISO weeks; cost, intervention, round,
+unit-economics, and scoring trends use valid `started` cohorts. Cost is
+API-equivalent cumulative USD, partial for active/waiting jobs, not spend within
+a week or infrastructure spend. Intervention is observed evidence through
+generation, not eventual lifetime probability. Rounds are current/final recorded
+values, not completed reviews. Missing fields have independent exclusions,
+undefined rates/means are null, and no historical buckets or stage/model history
+are invented.
+
+Unit economics divide whole-pipeline cost (including rejected and partial
+active/waiting jobs) by merged jobs — cost per merged PR, PRs per $1K, and
+wall-clock agent-hours per merged PR (`started`→`ended`, waiting time included,
+not summed session time) — all-time and by started-week cohort; all-time counts
+include merged legacy jobs without timestamps, cohorts do not. Scorer pass rates
+come from readable per-job `scores.json` and cover only jobs carrying that
+rubric's score; unscored jobs are excluded with a capped `unscored_jobs` warning
+and `coverage.scoring`. Rounds records carry `mean_round`, recomputed from raw
+distributions when combining, never averaged across repositories.
 
 JSON and CSV controls export the exact loaded combined data locally. Stable CSV
 header: `source,section,period,group,metric,value`; undefined values are empty
-cells. Test with:
+cells, with `unit_economics_all_time`/`unit_economics_by_week`,
+`scoring_all_time`/`scoring_by_week` (rubric names in the `group` column as
+`rubric:<name>`), and `mean_round` rows within the rounds sections. Test with:
 
 ```bash
 python3 -m unittest factory.tests.test_metrics factory.tests.test_metrics_dashboard -v
