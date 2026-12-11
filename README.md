@@ -538,6 +538,12 @@ repository (`gh auth login`). The scan never fetches: it reads the local
 `origin/<base>` ref, so run `git fetch` first when you want the newest merged
 state; a missing ref fails visibly instead of silently scanning stale history.
 
+The scanned branch comes from `base_branch` in the scanned checkout's
+`factory/config.json`. When that file is unreadable or has no usable
+`base_branch`, the scan falls back to `main` and says so on stderr — the
+fallback is never silent, because it can point the scan at a different branch
+than the repository actually uses.
+
 The three checks (all heuristic, all with false positives and negatives):
 
 - `secrets` — regex heuristics for likely credentials in tracked files:
@@ -882,8 +888,10 @@ factory/
   tests/test_workspace.py    # Offline workspace lifecycle/security tests
   tests/test_brain.py        # Offline brain injection, write-gate, freshness tests
   tests/test_rollback.py     # Offline rollback, attribution, and workflow tests
+  tests/test_post_merge_scan.py # Offline post-merge security scan tests
   scorers/                   # LLM-as-a-judge rubrics, policy, and pure scoring helpers
   bin/self-improve           # Failure aggregation into one improvement PR (operator-scheduled)
+  bin/post-merge-scan        # Base-branch security scan into one tracking issue (operator-scheduled)
   bin/mcp_policy.py          # Shared MCP policy validation and argv
   bin/brain_policy.py        # Shared brain injection into agent prompts
   bin/brain                  # Doc freshness check and operator PR command

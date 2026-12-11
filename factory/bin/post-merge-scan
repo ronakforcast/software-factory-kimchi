@@ -139,15 +139,29 @@ def gh(*args, cwd=None):
 # ---- Repository access ------------------------------------------------------
 
 
+def warn(message):
+    """A visible, non-fatal note on stderr."""
+    print(f"post-merge-scan: warning: {message}", file=sys.stderr)
+
+
 def read_base_branch(repo):
-    """base_branch from the scanned checkout's factory/config.json, else main."""
+    """base_branch from the scanned checkout's factory/config.json, else main.
+
+    A fallback to `main` is reported on stderr: it can point the scan at a
+    different branch than the repository actually uses, so it must never be
+    silent.
+    """
     try:
         value = json.loads((repo / CONFIG_PATH).read_text(encoding="utf-8"))
         branch = value.get("base_branch")
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError) as exc:
+        warn(f"could not read {CONFIG_PATH} in {repo} ({exc}); "
+             f"scanning {DEFAULT_BASE_BRANCH} instead")
         return DEFAULT_BASE_BRANCH
     if isinstance(branch, str) and branch.strip():
         return branch.strip()
+    warn(f"{CONFIG_PATH} in {repo} has no usable 'base_branch'; "
+         f"scanning {DEFAULT_BASE_BRANCH} instead")
     return DEFAULT_BASE_BRANCH
 
 
@@ -169,17 +183,31 @@ def resolve_commit(repo, ref):
             f"if the remote ref is missing") from exc
 
 
+def reject_unsafe_members(tar):
+    """Refuse archive members that would escape the snapshot directory.
+
+    `git archive` never emits such paths, but the extraction is a write to
+    disk, so the member names are checked on every Python version rather than
+    relying on the `filter=` argument that only exists from 3.12 on.
+    """
+    for member in tar.getmembers():
+        if member.name.startswith("/") or ".." in PurePosixPath(member.name).parts:
+            raise ScanError(
+                f"refusing to extract unsafe archive member: {member.name!r}")
+
+
 def build_snapshot(repo, sha):
     """Extract a fresh read-only snapshot of the committed tree into a temp dir."""
     tar_bytes = git(repo, "archive", "--format=tar", sha, binary=True)
     snapshot = Path(tempfile.mkdtemp(prefix="post-merge-scan-"))
     try:
         with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tar:
+            reject_unsafe_members(tar)
             try:
                 tar.extractall(snapshot, filter="data")
             except TypeError:  # Python < 3.12 has no filter= argument
                 tar.extractall(snapshot)
-    except (tarfile.TarError, OSError, EOFError) as exc:
+    except (tarfile.TarError, OSError, EOFError, ScanError) as exc:
         shutil.rmtree(snapshot, ignore_errors=True)
         raise ScanError(f"failed to extract the snapshot of {sha}: {exc}") from exc
     return snapshot

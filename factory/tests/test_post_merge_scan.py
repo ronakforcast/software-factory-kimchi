@@ -443,6 +443,62 @@ class PostMergeScanTest(unittest.TestCase):
         self.assertIn("Scanned ref: origin/trunk", out)
         self.assertIn("secrets: config/settings.py:2", out)
 
+    def test_unreadable_config_falls_back_loudly_to_main(self):
+        repo = self.make_repo(
+            commit_files=[("factory/config.json", "{not json"),
+                          ("config/settings.py", SETTINGS)])
+
+        code, out, err = self.run_main("--repo", str(repo))
+
+        self.assertEqual(code, 0)
+        self.assertIn("Scanned ref: origin/main", out)
+        self.assertIn("warning", err)
+        self.assertIn("could not read", err)
+        self.assertIn("factory/config.json", err)
+
+    def test_config_without_base_branch_falls_back_loudly_to_main(self):
+        repo = self.make_repo(
+            commit_files=[("factory/config.json", json.dumps({"other": 1})),
+                          ("config/settings.py", SETTINGS)])
+
+        code, out, err = self.run_main("--repo", str(repo))
+
+        self.assertEqual(code, 0)
+        self.assertIn("Scanned ref: origin/main", out)
+        self.assertIn("warning", err)
+        self.assertIn("no usable 'base_branch'", err)
+
+    def test_unsafe_archive_member_is_refused(self):
+        repo = self.make_repo(commit_files=[("README.md", "clean\n")])
+        tar_bytes = self.real_run(
+            ["git", "-C", str(repo), "archive", "--format=tar",
+             "origin/main"], capture_output=True).stdout
+
+        class EvilTar:
+            """A tarfile whose members all point outside the snapshot."""
+
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                return False
+
+            def getmembers(self):
+                return [mock.Mock(name="../escape.txt")]
+
+        with mock.patch.object(scan.tarfile, "open",
+                               return_value=EvilTar(tar_bytes)):
+            code, out, err = self.run_main("--repo", str(repo))
+
+        self.assertNotEqual(code, 0)
+        self.assertIn("unsafe archive member", err)
+        self.assertNotIn("No findings.", out)
+        for path in self.snapshot_dirs:
+            self.assertFalse(Path(path).exists())
+
     def test_branch_safety(self):
         repo = self.make_repo(
             commit_files=[("config/settings.py", SETTINGS)],
