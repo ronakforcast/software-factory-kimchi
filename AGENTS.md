@@ -112,3 +112,12 @@ factory/
 
 Serve the static dashboard from the registered checkouts' common ancestor to
 aggregate their job state on one board; it does not run jobs in those checkouts.
+
+The local board's **Running now** section groups every live job above the seven
+columns, with its stage-derived active agent, elapsed time, API-equivalent cost,
+compact token total and live pulse. Its concurrency meter counts slots with the
+same waiting/terminal exclusions as `factory/bin/job running()` and sums capacity
+from every registered checkout's `factory/config.json` on each poll (or the local
+`config.json` without a registry); unavailable or invalid config hides only the meter.
+`factory/bin/job` records cumulative `tokens_total` alongside `cost_usd` during its
+existing transcript scan and sync cadence.

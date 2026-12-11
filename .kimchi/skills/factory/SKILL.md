@@ -48,7 +48,7 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/bin/job                         the only writer of job.json
 <repo>/factory/bin/gate                        runs checks.sh in a worktree → round-N/checks.md
 <repo>/factory/bin/route                       risk + surfaces → the job's agents
-<repo>/factory/jobs/<job-id>/job.json          the job's state; the dashboard reads it
+<repo>/factory/jobs/<job-id>/job.json          state, cost_usd and tokens_total; the dashboard reads it
 <repo>/factory/jobs/<job-id>/issue.md          the issue, quoted as data
 <repo>/factory/jobs/<job-id>/intake.md         intake's decision, scope, risk, surfaces
 <repo>/factory/jobs/<job-id>/spec.md
@@ -87,7 +87,10 @@ Job: <id>. Job folder: <repo>/factory/jobs/<id>/. Main checkout: <repo>. Worktre
 ```
 
 `<header>` below means that line. Keep `Job folder: <path>/` exactly as shown:
-the job's cost is found by that string.
+the job's cost and cumulative token usage are associated with it by that string.
+`factory/bin/job sync` saves both `cost_usd` and integer `tokens_total` from the
+same deduplicated transcript usage records; tokens from unpriced models still
+count toward `tokens_total` even though they add no cost.
 
 Agents that open pages get ports. With `n` the job number (`004` → 4), the
 builder gets `5100 + 10n`, `reviewer-ux` `5101 + 10n` and `reviewer-ui`
