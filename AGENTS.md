@@ -32,16 +32,18 @@ warnings. Exhausted factory budgets hold only new work and needs-info resumes;
 running jobs finish. Over-budget jobs wait for a higher per-job limit or
 rejection. See `.kimchi/skills/factory/SKILL.md` for the full controls.
 
-### Remote-only gates
+### Remote Workspaces gates
 
-`factory/bin/gate` runs checks only in a short-lived Kimchi Remote Workspace;
-it never falls back to local check execution. Install `python3 -m pip install
--r factory/requirements.txt` and set `KIMCHI_API_KEY` (workspace-management API
-key), `KIMCHI_ORG_ID` (organization ID), and
+`factory/bin/gate` runs checks in a short-lived Kimchi Remote Workspace when
+`KIMCHI_API_KEY` and `KIMCHI_ORG_ID` are set, and falls back to the local
+worktree otherwise. Install `python3 -m pip install -r
+factory/requirements.txt`. For private repositories, also set
 `KIMCHI_GITHUB_TOKEN_SECRET_ID` (UUID of a pre-created Kimchi secret holding a
-read-capable GitHub token). The secret needs the organization Owner or Member
-workspace permissions and is injected remotely as `GITHUB_TOKEN`; the host's
-GitHub token is not copied.
+read-capable GitHub token) and add
+`"secretMappings": {"GITHUB_TOKEN": "${KIMCHI_GITHUB_TOKEN_SECRET_ID}"}` to
+`factory/workspace.json`; public repositories clone anonymously. The API
+identity needs the organization Owner or Member workspace permissions; keys
+without template permission create workspaces directly from the spec.
 
 `factory/workspace.json` defines the reusable `factory-ci` template, deny-by-
 default egress, and the GitHub, npm, and PyPI allowlist. Customize registries
