@@ -3,6 +3,7 @@
 /factory/metrics.json
 /factory/priority-cache.json
 /factory/prioritize-sessions/
+/factory/benchmark/
 /.worktrees/
 /.kimchi/ferments/
 
