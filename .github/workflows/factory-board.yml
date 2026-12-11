@@ -61,7 +61,9 @@ jobs:
           
           echo "FIELD_ID=$(jq -r '.id' /tmp/field.json)" >> $GITHUB_ENV
           echo "STATUS_INTAKE=$(jq -r '.options[] | select(.name=="Intake") | .id' /tmp/field.json)" >> $GITHUB_ENV
+          echo "STATUS_NEEDS_INFO=$(jq -r '.options[] | select(.name=="Needs Info") | .id' /tmp/field.json)" >> $GITHUB_ENV
           echo "STATUS_NEEDS_HUMAN=$(jq -r '.options[] | select(.name=="Needs Human") | .id' /tmp/field.json)" >> $GITHUB_ENV
+          echo "STATUS_REJECTED=$(jq -r '.options[] | select(.name=="Rejected") | .id' /tmp/field.json)" >> $GITHUB_ENV
           echo "STATUS_DONE=$(jq -r '.options[] | select(.name=="Done") | .id' /tmp/field.json)" >> $GITHUB_ENV
 
           # Get the Cost field, creating it as text when it doesn't exist
@@ -225,19 +227,18 @@ jobs:
             }' --jq '.data.user.projectV2.items.nodes[] | select(.content.number == ${{ github.event.issue.number }}) | .id')
 
           if [ -n "$ITEM_ID" ]; then
-            # Keep in Intake but the label shows it's waiting for info
             gh api graphql -f query='
               mutation {
                 updateProjectV2ItemFieldValue(input: {
                   projectId: "'"$PROJECT_ID"'"
                   itemId: "'"$ITEM_ID"'"
                   fieldId: "'"$FIELD_ID"'"
-                  value: {singleSelectOptionId: "'"$STATUS_INTAKE"'"}
+                  value: {singleSelectOptionId: "'"$STATUS_NEEDS_INFO"'"}
                 }) {
                   projectV2Item { id }
                 }
               }'
-            echo "✓ Issue #${{ github.event.issue.number }} marked needs-info (stays in Intake with label)"
+            echo "✓ Issue #${{ github.event.issue.number }} moved to Needs Info"
           fi
 
       - name: Move to Needs Human (on factory:needs-human label)
@@ -289,8 +290,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.PROJECT_TOKEN }}
         run: |
-          move_to_done() {
+          set_status() {
             local num=$1
+            local status_id=$2
+            local label=$3
             ITEM_ID=$(gh api graphql -f query='
               query {
                 user(login: "'"$PROJECT_OWNER"'") {
@@ -307,7 +310,7 @@ jobs:
                   }
                 }
               }' --jq ".data.user.projectV2.items.nodes[] | select(.content.number == $num) | .id")
-            
+
             if [ -n "$ITEM_ID" ]; then
               gh api graphql -f query='
                 mutation {
@@ -315,17 +318,24 @@ jobs:
                     projectId: "'"$PROJECT_ID"'"
                     itemId: "'"$ITEM_ID"'"
                     fieldId: "'"$FIELD_ID"'"
-                    value: {singleSelectOptionId: "'"$STATUS_DONE"'"}
+                    value: {singleSelectOptionId: "'"$status_id"'"}
                   }) {
                     projectV2Item { id }
                   }
                 }'
-              echo "✓ Moved #$num to Done"
+              echo "✓ Moved #$num to $label"
             fi
           }
-          
+          move_to_done() { set_status "$1" "$STATUS_DONE" "Done"; }
+          move_to_rejected() { set_status "$1" "$STATUS_REJECTED" "Rejected"; }
+
           if [ "${{ github.event_name }}" == "issues" ]; then
-            move_to_done ${{ github.event.issue.number }}
+            LABELS='${{ toJson(github.event.issue.labels.*.name) }}'
+            if echo "$LABELS" | grep -q 'factory:rejected'; then
+              move_to_rejected ${{ github.event.issue.number }}
+            else
+              move_to_done ${{ github.event.issue.number }}
+            fi
           else
             # PR merged - move PR and any linked issues to Done
             move_to_done ${{ github.event.pull_request.number }}

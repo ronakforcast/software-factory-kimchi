@@ -28,6 +28,26 @@ intake → spec → build → gate → review → approve, one PR per issue. Sta
 `factory/jobs/` (gitignored); `factory/bin/job` is its only writer. Checks:
 `factory/checks.sh`.
 
+### Remote-only gates
+
+`factory/bin/gate` runs checks only in a short-lived Kimchi Remote Workspace;
+it never falls back to local check execution. Install `python3 -m pip install
+-r factory/requirements.txt` and set `KIMCHI_API_KEY` (workspace-management API
+key), `KIMCHI_ORG_ID` (organization ID), and
+`KIMCHI_GITHUB_TOKEN_SECRET_ID` (UUID of a pre-created Kimchi secret holding a
+read-capable GitHub token). The secret needs the organization Owner or Member
+workspace permissions and is injected remotely as `GITHUB_TOKEN`; the host's
+GitHub token is not copied.
+
+`factory/workspace.json` defines the reusable `factory-ci` template, deny-by-
+default egress, and the GitHub, npm, and PyPI allowlist. Customize registries
+there when project checks need them. Set `KIMCHI_CI_GPU=1` to request one GPU
+(`0` is the CPU-only default); the selected organization and cluster must
+support `resources.gpu`. Workspace creation, transport, source verification,
+and cleanup failures fail the gate. Every created workspace is deleted in all
+outcomes, and a deletion failure fails an otherwise passing gate. See the
+[Remote Workspaces API](https://docs.kimchi.dev/docs/coding-workspaces-api.md).
+
 ### Using GitHub as Your Board (No localhost needed!)
 
 Instead of running a local dashboard, use GitHub's built-in views:
@@ -109,8 +129,12 @@ factory/
   config.json                 concurrency, rounds, labels, routing, protected paths, prices
   retries.json                per-stage execution-error budgets and exponential backoff
   checks.sh                   your repo's checks (add your commands here)
+  workspace.json              isolated workspace resources, egress, and secret reference
+  requirements.txt            pinned synchronous WebSocket client
+  tests/test_workspace.py     offline workspace lifecycle and security tests
+  bin/workspace.py            Kimchi API, source transport, remote PTY, and cleanup
   bin/job                     the only writer of job.json; refuses illegal moves; merges
-  bin/gate                    runs checks.sh in a job's worktree → round-N/checks.md
+  bin/gate                    reconstructs the job tree remotely → round-N/checks.md
   bin/route                   risk + surfaces → the job's reviewers and models
   dashboard.html              the board
   repos.json                 optional read-only registry of local checkouts
