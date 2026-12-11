@@ -25,6 +25,76 @@ if str(BIN) not in sys.path:
 import mcp_policy  # noqa: E402
 import brain_policy  # noqa: E402
 
+# Agents that must stay read-only: plan mode enforces it, --no-approve keeps a
+# repo from escalating its own permissions, and denied tools close the network.
+PLAN_AGENTS = {"investigator"}
+
+# Tools a read-only agent may not use. The web tools are denied because the
+# investigator stays inside the checkout; the fetchers are denied too because
+# a read-only shell can still reach the network through them.
+DENIED_TOOLS = "web_fetch,web_search,curl,wget"
+
+# Agents whose contract artifact is the session's own reply. Plan mode blocks
+# every write, so such an agent cannot create its artifact itself: the
+# launcher captures the headless run's stdout and materializes the artifact
+# from it. The agent stays read-only; the factory owns the file.
+REPLY_ARTIFACTS = {"investigator": "investigation.md"}
+
+
+def extract_report(text):
+    """Return the report an agent replied with, or None when there is none.
+
+    The reply is the agent's whole answer: the report starts at its first
+    `OUTCOME:` line. Anything before it (a banner, a greeting) is dropped, so
+    only the report itself is written to the artifact. A fenced reply is
+    unwrapped, because a report quoted in a code fence is still a report.
+    """
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if not line.startswith("OUTCOME:"):
+            continue
+        body = lines[index:]
+        while body and not body[-1].strip():
+            body.pop()
+        if body and body[0].strip() == "```":
+            body = body[1:]
+        if body and body[-1].strip() == "```":
+            body = body[:-1]
+        return "\n".join(body).strip() + "\n"
+    return None
+
+
+def write_report(agent, job_dir, text):
+    """Write the agent's reply to its contract artifact. Return the path.
+
+    The file is written even when the reply has no `OUTCOME:` line: the stage
+    validation then reports the malformed report, which the orchestrator
+    treats as a retryable execution failure, not a verdict.
+    """
+    name = REPLY_ARTIFACTS[agent]
+    path = job_dir / name
+    report = extract_report(text)
+    body = report if report is not None else text.strip() + "\n"
+    path.write_text(body)
+    return path
+
+
+def archive_artifact(job_dir, name):
+    """Archive a stale artifact so only the latest attempt can validate.
+
+    A report belongs to exactly one attempt. When a run is retried, the
+    previous report is kept as `<stem>-<k>.<ext>` — the same convention the
+    stage machine uses when it re-enters the investigation — so a failed run
+    can never leave a report that validates a later transition.
+    """
+    path = job_dir / name
+    if not path.exists():
+        return None
+    stem, _, suffix = name.rpartition(".")
+    archived = job_dir / f"{stem}-{len(list(job_dir.glob(f'{stem}-*.{suffix}'))) + 1}.{suffix}"
+    path.rename(archived)
+    return archived
+
 
 def route_model(agent, repo):
     result = subprocess.run(
@@ -48,9 +118,12 @@ def build_command(agent, job_id, model, task, repo, cwd):
         "--model", model,
         "--session-dir", str(sessions),
         "--append-system-prompt", brain_policy.system_prompt(repo, contract.read_text()),
-        "--approve",
-        *mcp_policy.launch_args(repo),
     ]
+    if agent in PLAN_AGENTS:
+        command += ["--plan", "--no-approve", "--deny-tool", DENIED_TOOLS]
+    else:
+        command += ["--approve"]
+    command += [*mcp_policy.launch_args(repo)]
     return command, sessions
 
 
@@ -85,13 +158,40 @@ def main(argv=None, repo=REPO, task=None):
         return 2
 
     env = os.environ.copy()
-    env["KIMCHI_PERMISSIONS"] = "auto"
+    env["KIMCHI_PERMISSIONS"] = "plan" if args.agent in PLAN_AGENTS else "auto"
+    artifact = args.agent in REPLY_ARTIFACTS
+    if artifact:
+        # Only this attempt's report may validate the stage.
+        archive_artifact(job_dir, REPLY_ARTIFACTS[args.agent])
     try:
-        result = subprocess.run(command, cwd=cwd, env=env, check=False)
+        if artifact:
+            # A read-only agent cannot write its own artifact: the launcher
+            # captures the headless run's stdout and writes the file.
+            result = subprocess.run(command, cwd=cwd, env=env, check=False,
+                                    stdout=subprocess.PIPE, text=True,
+                                    errors="replace")
+        else:
+            result = subprocess.run(command, cwd=cwd, env=env, check=False)
         returncode = result.returncode
     except OSError as exc:
         print(f"spawn: couldn't invoke kimchi: {exc}", file=sys.stderr)
         returncode = 2
+
+    if artifact and returncode == 0:
+        reply = result.stdout if isinstance(result.stdout, str) else ""
+        try:
+            path = write_report(args.agent, job_dir, reply)
+        except OSError as exc:
+            print(f"spawn: couldn't write the report: {exc}", file=sys.stderr)
+            returncode = 2
+        else:
+            print(f"spawn: wrote {path}", file=sys.stderr)
+            # The reply is captured, not inherited: show it so the run stays
+            # readable in the operator's log.
+            print(reply.strip(), file=sys.stderr)
+            if not extract_report(reply):
+                print("spawn: the reply has no OUTCOME line; the report is malformed",
+                      file=sys.stderr)
 
     sync = subprocess.run(
         [str(repo / "factory" / "bin" / "job"), "sync", args.job_id],

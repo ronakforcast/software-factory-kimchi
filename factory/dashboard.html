@@ -383,18 +383,18 @@
 const POLL_MS = 2000
 const COLUMNS = [
   { label: 'Intake', who: 'intake · fable', stages: ['intake', 'needs-info'] },
-  { label: 'Spec', who: 'spec-writer · opus', stages: ['spec'] },
+  { label: 'Spec', who: 'investigator · spec-writer · opus', stages: ['investigate', 'spec'] },
   { label: 'Build', who: 'builder · gate', stages: ['build', 'gate'] },
   { label: 'Review', who: 'routed reviewers', stages: ['review'] },
   { label: 'Approve', who: 'approver · merge', stages: ['approve', 'merging'] },
   { label: 'Needs human', who: 'you', stages: ['needs-human'], cls: 'human' },
-  { label: 'Done', who: 'merged · rejected', stages: ['merged', 'rejected'], cls: 'merged-col' },
+  { label: 'Done', who: 'merged · rejected · no-change', stages: ['merged', 'rejected', 'no-change'], cls: 'merged-col' },
 ]
 const STAGES = new Set(COLUMNS.flatMap((c) => c.stages))
-const LIVE = new Set(['intake', 'spec', 'build', 'gate', 'review', 'approve', 'merging'])
+const LIVE = new Set(['intake', 'investigate', 'spec', 'build', 'gate', 'review', 'approve', 'merging'])
 const SHORT = { code: 'code', ux: 'ux', ui: 'ui', security: 'sec' }
-const STAGE_AGENTS = { intake: 'intake', spec: 'spec-writer', build: 'builder', gate: 'gate', approve: 'approver', merging: 'merge' }
-const NO_SLOT = new Set(['merged', 'rejected', 'needs-info', 'needs-human'])
+const STAGE_AGENTS = { intake: 'intake', investigate: 'investigator', spec: 'spec-writer', build: 'builder', gate: 'gate', approve: 'approver', merging: 'merge' }
+const NO_SLOT = new Set(['merged', 'rejected', 'no-change', 'needs-info', 'needs-human'])
 
 const $ = (id) => document.getElementById(id)
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) =>
@@ -539,11 +539,12 @@ function routingLine(job) {
 function card(job, rounds, runningNow = false) {
   const live = LIVE.has(job.stage)
   const human = job.stage === 'needs-human'
-  const done = job.stage === 'merged' || job.stage === 'rejected'
+  const done = job.stage === 'merged' || job.stage === 'rejected' || job.stage === 'no-change'
   const [num, ...slug] = job.id.split('-')
   const flag = human ? '<span class="flag">your call</span>'
     : job.stage === 'needs-info' ? '<span class="flag wait">asked author</span>'
-    : job.stage === 'rejected' ? '<span class="flag wait">rejected</span>' : ''
+    : job.stage === 'rejected' ? '<span class="flag wait">rejected</span>'
+    : job.stage === 'no-change' ? '<span class="flag wait">no change needed</span>' : ''
   const risk = job.intake?.risk
   const meta = [
     !runningNow && risk ? `<span class="risk-${esc(risk)}">${esc(risk)}</span>` : '',

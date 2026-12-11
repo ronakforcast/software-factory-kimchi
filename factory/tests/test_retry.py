@@ -138,6 +138,9 @@ class RetryTests(unittest.TestCase):
         gate = self.make_job("002-gate", "gate")
         self.assertIn("1/1", self.retry(build))
         self.assertIn("1/2", self.retry(gate))
+        self.write_policy(investigate=2)
+        investigation = self.make_job("003-investigate", "investigate")
+        self.assertIn("1/2", self.retry(investigation))
         self.write_policy(initial=0)
         with self.assertRaisesRegex(job_script.Refused, "initial_delay_seconds"):
             job_script.retry_policy("build")

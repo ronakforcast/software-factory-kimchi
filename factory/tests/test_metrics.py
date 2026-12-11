@@ -88,6 +88,25 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(current["outcomes"]["merged_rate"]["value"], 0.0)
         self.assertEqual(current["outcomes"]["merged_rate"]["denominator"], 1)
 
+    def test_no_change_is_a_terminal_non_merged_outcome(self):
+        self.add_job("no-change", {
+            "stage": "no-change", "started": "2026-01-01T00:00:00Z", "ended": "2026-01-02T00:00:00Z"
+        })
+        self.add_job("merged", {
+            "stage": "merged", "started": "2026-01-01T00:00:00Z", "ended": "2026-01-02T00:00:00Z"
+        })
+
+        result = self.snapshot()
+        outcomes = result["outcomes"]["all_time"]
+        self.assertEqual(outcomes["merged"], 1)
+        self.assertEqual(outcomes["rejected"], 1)
+        self.assertEqual(outcomes["terminal"], 2)
+        self.assertEqual(result["coverage"]["outcome_completion"], {
+            "terminal_jobs": 2, "eligible": 2, "excluded": 0
+        })
+        week = self.period(result["outcomes"]["by_week"], "2026-W01")
+        self.assertEqual((week["merged"], week["rejected"]), (1, 1))
+
     def test_cost_by_complexity_zero_partial_unknown_and_invalid(self):
         self.add_job("low-zero", {
             "stage": "build", "started": "2026-01-01T00:00:00Z", "cost_usd": 0,

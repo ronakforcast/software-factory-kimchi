@@ -64,11 +64,12 @@ COST_MARKER = "<!-- factory:cost -->"
 PROGRESS_MARKER = "<!-- factory:progress -->"
 TELEPORT_MARKER = "<!-- factory:teleport -->"
 WATCH_INTERVAL = 30
-ACTIVE = {"intake", "spec", "build", "gate", "review", "approve", "merging"}
+ACTIVE = {"intake", "investigate", "spec", "build", "gate", "review", "approve", "merging"}
 PROGRESS_TEXT_LIMIT = 200
 
 TRANSITIONS = {
-    "intake": {"needs-info", "rejected", "spec"},
+    "intake": {"needs-info", "rejected", "investigate"},
+    "investigate": {"spec", "needs-info", "no-change"},
     "needs-info": {"intake", "rejected"},
     "spec": {"build"},
     "build": {"gate", "needs-human"},
@@ -78,8 +79,8 @@ TRANSITIONS = {
     "merging": {"needs-human"},
     "needs-human": {"build", "rejected"},
 }
-TERMINAL = {"merged", "rejected"}
-RETRY_STAGES = {"intake", "spec", "build", "gate", "review", "approve", "merging"}
+TERMINAL = {"merged", "rejected", "no-change"}
+RETRY_STAGES = {"intake", "investigate", "spec", "build", "gate", "review", "approve", "merging"}
 ARTIFACT_STAGES = {"review", "approve"}
 ARTIFACT_RETRY_LIMIT = 1
 REVIEW_HEADERS = {"VERDICT: PASS": "PASS", "VERDICT: CHANGES": "CHANGES"}
@@ -1407,10 +1408,11 @@ def advance(job, stage, execution_exhaustion=False, budget_stop=False, teleport_
             run(["git", "push", "origin", "--delete", job["branch"]], check=False)
 
     elif old == "intake":
-        want = {"needs-info": "NEEDS-INFO", "rejected": "REJECT", "spec": "ACCEPT"}[stage]
+        want = {"needs-info": "NEEDS-INFO", "rejected": "REJECT",
+                "investigate": "ACCEPT"}[stage]
         require(decision == want, f"intake.md says DECISION: {decision}, not {want}")
         title = f"### Factory intake: {decision}"
-        if stage == "spec":
+        if stage == "investigate":
             require(job["agents"], "route the job first: factory/bin/route " + job["id"])
             i = job["intake"]
             title += f" (risk {i['risk']}, surfaces: {', '.join(i['surfaces']) or 'none'})"
@@ -1420,9 +1422,40 @@ def advance(job, stage, execution_exhaustion=False, budget_stop=False, teleport_
         elif stage == "rejected":
             label("issue", job["issue"], remove=LABELS["queue"])
         else:
+            # A re-entered investigation never inherits a stale report.
+            report = d / "investigation.md"
+            if report.exists():
+                k = len(list(d.glob("investigation-*.md"))) + 1
+                report.rename(d / f"investigation-{k}.md")
             run(["git", "fetch", "origin", BASE])
+            if Path(job["worktree"]).exists():
+                run(["git", "worktree", "remove", "--force", job["worktree"]], check=False)
             Path(job["worktree"]).parent.mkdir(parents=True, exist_ok=True)
-            run(["git", "worktree", "add", "-b", job["branch"], job["worktree"], f"origin/{BASE}"])
+            run(["git", "worktree", "add", "-B", job["branch"], job["worktree"], f"origin/{BASE}"])
+
+    elif old == "investigate":
+        report = d / "investigation.md"
+        if not report.exists():
+            raise ExecutionError(
+                "investigation.md doesn't exist; the investigator's reply is missing")
+        want = {"spec": "CONTINUE", "needs-info": "NEEDS-INFO", "no-change": "NO-CHANGE"}[stage]
+        outcome = header(report).get("OUTCOME")
+        if not outcome:
+            raise ExecutionError(
+                f"investigation.md has no OUTCOME header on its first line; expected {want}")
+        require(outcome == want, f"investigation.md says OUTCOME: {outcome}, not {want}")
+        required = {"spec": "Draft acceptance criteria", "needs-info": "Questions",
+                    "no-change": "Evidence"}[stage]
+        body = section(report, required)
+        if not body:
+            raise ExecutionError(
+                f"investigation.md has an empty or missing ## {required} section")
+        if stage == "needs-info":
+            comment("issue", job["issue"], f"### Factory: investigation needs info\n\n{body}")
+            label("issue", job["issue"], add=LABELS["needs_info"])
+        elif stage == "no-change":
+            comment("issue", job["issue"], f"### Factory: no change needed\n\n{body}")
+            label("issue", job["issue"], remove=LABELS["queue"])
 
     elif old == "needs-info":
         require_slot(job["id"])
@@ -1854,6 +1887,8 @@ def cmd_queue():
             other_rows.append(("skip", n, j["id"], j["stage"], f"rejected; delete factory/jobs/{j['id']} to retry"))
         elif j["stage"] == "merged":
             other_rows.append(("skip", n, j["id"], j["stage"], "merged"))
+        elif j["stage"] == "no-change":
+            other_rows.append(("skip", n, j["id"], j["stage"], "no change needed"))
         else:
             running_rows.append(("resume", n, j["id"], j["stage"], f"round {j['round']}"))
     for n, j in sorted(jobs.items()):

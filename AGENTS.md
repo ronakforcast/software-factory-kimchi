@@ -262,6 +262,9 @@ intake (auto) ── NEEDS-INFO → asks the author on the issue, waits for a re
         ▼ ACCEPT, maybe rescoped; rates risk + surfaces
 route (script)    picks reviewers/models; optional size/execution classification
         ▼
+investigator (auto) → read-only; replies with the report the launcher writes
+        ▼            to investigation.md; NO-CHANGE ends the job,
+        ▼            NEEDS-INFO parks it; CONTINUE goes to spec
 spec-writer (auto) → spec.md
         ▼
 builder (auto) → ordinary Agent, or high-complexity one-shot Ferment
@@ -363,6 +366,7 @@ before any state changes.
   skills/factory/SKILL.md     the orchestrator: queue, concurrency, the pipeline
   agents/
     intake.md                 auto default   worth building? at what scope? risk + surfaces
+    investigator.md           auto default   read-only report before spec (launcher writes it)
     spec-writer.md            auto default   spec.md
     builder.md                auto default   code, commits, the PR, build.md
     reviewer-code.md          config default correctness, simplicity, tests
@@ -462,9 +466,9 @@ persisted counter; crashes and tool failures keep the generic budgets above.
 A second artifact failure uses the controlled `needs-human` escalation,
 preserves other valid reviews, and does not consume a build round.
 
-`factory/models.json` defaults intake, spec-writer, builder and approver to
-Kimchi's `auto` model. Its `overrides` map can pin any agent to a complete
-model ID. The orchestrator resolves the four pipeline stages with
+`factory/models.json` defaults intake, investigator, spec-writer, builder and
+approver to Kimchi's `auto` model. Its `overrides` map can pin any agent to a
+complete model ID. The orchestrator resolves the five pipeline stages with
 `factory/bin/route model <agent>` on every new spawn. Reviewer inclusion and
 baseline models still come from risk and surfaces in `factory/config.json`;
 `models.json` can override a reviewer's baseline without changing reviewer

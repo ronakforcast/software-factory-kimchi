@@ -2,6 +2,7 @@
   "initial_delay_seconds": 60,
   "stages": {
     "intake": { "max_retries": 3 },
+    "investigate": { "max_retries": 3 },
     "spec": { "max_retries": 3 },
     "build": { "max_retries": 3 },
     "gate": { "max_retries": 3 },
