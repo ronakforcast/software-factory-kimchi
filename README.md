@@ -153,6 +153,48 @@ Run the offline tests (no credentials or network required):
 python3 -m unittest discover -s factory/tests -v
 ```
 
+## Slack and Discord notifications
+
+The factory can send one best-effort webhook message when a job is **escalated** to
+`needs-human`, **failed** after its final gate/review round, or **succeeded** by
+merging. Non-final failures, other transitions, and retries never send messages.
+Delivery does not affect job transitions, and notifications are disabled when no
+webhook is configured.
+
+Edit the committed, non-secret `factory/notifications.json` to enable or disable
+individual events, change templates, and configure mention targets. Configure
+one HTTPS Slack incoming webhook or Discord webhook with either method below;
+the URL hostname and path determine the platform. The environment variable
+takes precedence over the local file.
+
+```bash
+export FACTORY_NOTIFICATION_WEBHOOK_URL='https://hooks.slack.com/services/REPLACE/WITH/YOURS'
+```
+
+Alternatively, create the gitignored `factory/notifications.local.json`:
+
+```json
+{ "webhook_url": "..." }
+```
+
+Templates support `{job_id}`, `{issue_number}`, `{issue_title}`, `{pr_url}`,
+`{reason}`, `{cost}`, and `{mention}`. For example:
+
+```json
+"{mention}Job {job_id} needs help with #{issue_number}: {issue_title}\n{reason}"
+```
+
+By default, escalation and failure messages mention nobody and successful merge
+messages omit `{mention}`. To allow exactly one target, set `mentions.slack` to
+a user mention such as `<@U012ABCDE>` or subteam mention such as
+`<!subteam^S012ABCDE>`, or set `mentions.discord` to a numeric user mention
+such as `<@123456789012345678>` or role mention such as
+`<@&123456789012345678>`. Other mention-like text in templates and job content
+is neutralized.
+
+Webhook mode does not provide thread replies. Budget-threshold notices are not
+implemented.
+
 ## Commands
 
 | Command | What it does |

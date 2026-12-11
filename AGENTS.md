@@ -152,11 +152,13 @@ factory/
   config.json                 concurrency, rounds, labels, routing, protected paths, prices
   retries.json                per-stage execution-error budgets and exponential backoff
   budget.json                 opt-in per-job, UTC daily and ISO-weekly cost limits
+  notifications.json          Slack/Discord event switches, templates and mention targets
   checks.sh                   your repo's checks (add your commands here)
   workspace.json              isolated workspace resources, egress, and secret reference
   requirements.txt            pinned synchronous WebSocket client
   tests/test_workspace.py     offline workspace lifecycle and security tests
   bin/workspace.py            Kimchi API, source transport, remote PTY, and cleanup
+  bin/notifications.py        best-effort, sanitized Slack/Discord webhook delivery
   bin/job                     the only writer of job.json; refuses illegal moves; merges
   bin/gate                    reconstructs the job tree remotely → round-N/checks.md
   bin/route                   risk + surfaces → the job's reviewers and models

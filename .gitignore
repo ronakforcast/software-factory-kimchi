@@ -1,5 +1,6 @@
 # Software Factory runtime state
 /factory/jobs/
+/factory/notifications.local.json
 /.worktrees/
 
 # macOS

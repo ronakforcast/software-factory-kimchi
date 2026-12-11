@@ -1,0 +1,20 @@
+{
+  "events": {
+    "escalated": {
+      "enabled": true,
+      "template": "{mention}Factory job {job_id} needs human attention for issue #{issue_number}: {issue_title}\nReason: {reason}\n{pr_url}"
+    },
+    "failed": {
+      "enabled": true,
+      "template": "{mention}Factory job {job_id} failed after its final round for issue #{issue_number}: {issue_title}\nReason: {reason}\n{pr_url}"
+    },
+    "succeeded": {
+      "enabled": true,
+      "template": "Factory job {job_id} merged issue #{issue_number}: {issue_title}\nPR: {pr_url}\nCost: {cost}"
+    }
+  },
+  "mentions": {
+    "slack": "",
+    "discord": ""
+  }
+}
