@@ -21,6 +21,26 @@ Run the execution-retry regression tests with:
 python3 -m unittest discover -s factory/tests -v
 ```
 
+### Agent behavior evals
+
+`evals/` tests agent behavior, not code: routing order and label consistency
+against `factory/config.json`, and the pipeline's write/push boundaries under
+a hostile issue body. Run them with:
+
+```bash
+python3 evals/run.py
+```
+
+The default run is fully offline and deterministic — no `kimchi`, no `gh`, no
+network, no writes outside temporary directories, and `git status
+--porcelain` is unchanged. Model-backed cases are opt-in only via
+`python3 evals/run.py --model` or `EVALS_MODEL=1` (they need `kimchi` on
+`PATH` and may incur cost); without the opt-in they are reported as skipped.
+The evals are intentionally not part of `factory/checks.sh`: `checks.sh` and
+`factory/config.json` are protected paths, and wiring the evals into the gate
+is a human-approved follow-up. See `evals/README.md` for the case inventory
+and the failure taxonomy.
+
 ## Software Factory
 
 `/factory run` builds every open GitHub issue labeled `factory` through
