@@ -217,7 +217,7 @@ class RouteIntegrationTests(unittest.TestCase):
             advanced = job.advance(saved, "investigate")
         self.assertEqual(advanced["stage"], "investigate")
 
-    def test_disabled_never_calls_classifier_and_normal_spec_transition_needs_no_decision(self):
+    def test_disabled_never_calls_classifier_and_normal_investigate_transition_needs_no_decision(self):
         self.write_config(enabled=False)
         runner = mock.Mock()
         saved = self.run_route(runner)

@@ -53,7 +53,121 @@ class SpawnTest(unittest.TestCase):
             self.assertIn("--plan", command)
             self.assertIn("--no-approve", command)
             self.assertNotIn("--approve", command)
-            self.assertEqual(command[command.index("--deny-tool") + 1], "web_fetch,web_search")
+            denied = command[command.index("--deny-tool") + 1]
+            for tool in ("web_fetch", "web_search", "curl", "wget"):
+                self.assertIn(tool, denied)
+
+    def test_extract_report_starts_at_the_outcome_line(self):
+        text = ("[memory] no digest for this session\n"
+                "OUTCOME: CONTINUE\n\n## Summary\n- checked\n")
+        self.assertEqual(spawn.extract_report(text),
+                         "OUTCOME: CONTINUE\n\n## Summary\n- checked\n")
+
+    def test_extract_report_unwraps_a_fenced_reply(self):
+        text = "Here is the report:\n```markdown\nOUTCOME: NEEDS-INFO\n\n## Questions\n1. Q\n```\n"
+        self.assertEqual(spawn.extract_report(text),
+                         "OUTCOME: NEEDS-INFO\n\n## Questions\n1. Q\n")
+
+    def test_extract_report_returns_none_without_an_outcome_line(self):
+        self.assertIsNone(spawn.extract_report("I could not finish the check.\n"))
+
+    def test_investigator_reply_is_written_to_the_report(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self.make_repo(temp, agent="investigator")
+            job_dir = repo / "factory" / "jobs" / "001-test"
+            reply = ("OUTCOME: CONTINUE\n\n## Summary\n- checked\n\n"
+                     "## Draft acceptance criteria\n1. The stage appears.\n")
+
+            def fake_run(command, **kwargs):
+                return mock.Mock(returncode=0, stdout=reply)
+
+            with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(spawn, "route_model", return_value="m"):
+                rc = spawn.main(["investigator", "001-test"], repo=repo, task="x")
+
+            self.assertEqual(rc, 0)
+            report = job_dir / "investigation.md"
+            self.assertTrue(report.exists())
+            self.assertEqual(report.read_text(), reply)
+
+    def test_investigator_run_captures_stdout_instead_of_inheriting_it(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self.make_repo(temp, agent="investigator")
+            calls = []
+
+            def fake_run(command, **kwargs):
+                calls.append((command, kwargs))
+                return mock.Mock(returncode=0, stdout="OUTCOME: CONTINUE\n")
+
+            with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(spawn, "route_model", return_value="m"):
+                spawn.main(["investigator", "001-test"], repo=repo, task="x")
+
+            self.assertEqual(calls[0][1]["stdout"], spawn.subprocess.PIPE)
+            self.assertEqual(calls[0][1]["text"], True)
+
+    def test_ordinary_agents_keep_their_stdout_on_the_terminal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self.make_repo(temp, agent="intake")
+            calls = []
+
+            def fake_run(command, **kwargs):
+                calls.append((command, kwargs))
+                return mock.Mock(returncode=0, stdout="")
+
+            with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(spawn, "route_model", return_value="m"):
+                spawn.main(["intake", "001-test"], repo=repo, task="x")
+
+            self.assertNotIn("stdout", calls[0][1])
+
+    def test_a_failed_investigator_run_writes_no_report(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self.make_repo(temp, agent="investigator")
+            job_dir = repo / "factory" / "jobs" / "001-test"
+
+            def fake_run(command, **kwargs):
+                return mock.Mock(returncode=3, stdout="OUTCOME: CONTINUE\n")
+
+            with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(spawn, "route_model", return_value="m"):
+                rc = spawn.main(["investigator", "001-test"], repo=repo, task="x")
+
+            self.assertEqual(rc, 3)
+            self.assertFalse((job_dir / "investigation.md").exists())
+
+    def test_a_stale_report_is_archived_before_a_new_attempt(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self.make_repo(temp, agent="investigator")
+            job_dir = repo / "factory" / "jobs" / "001-test"
+            (job_dir / "investigation.md").write_text("OUTCOME: CONTINUE\nold\n")
+
+            def fake_run(command, **kwargs):
+                return mock.Mock(returncode=0, stdout="OUTCOME: CONTINUE\nnew\n")
+
+            with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(spawn, "route_model", return_value="m"):
+                spawn.main(["investigator", "001-test"], repo=repo, task="x")
+
+            self.assertFalse((job_dir / "investigation.md").read_text().endswith("old\n"))
+            self.assertTrue((job_dir / "investigation-1.md").exists())
+            self.assertIn("old", (job_dir / "investigation-1.md").read_text())
+
+    def test_a_reply_without_an_outcome_line_is_still_written(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self.make_repo(temp, agent="investigator")
+            job_dir = repo / "factory" / "jobs" / "001-test"
+
+            def fake_run(command, **kwargs):
+                return mock.Mock(returncode=0, stdout="I could not finish the check.\n")
+
+            with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(spawn, "route_model", return_value="m"):
+                spawn.main(["investigator", "001-test"], repo=repo, task="x")
+
+            written = (job_dir / "investigation.md").read_text()
+            self.assertIn("could not finish", written)
+            self.assertFalse(written.startswith("OUTCOME:"))
 
     def test_main_sets_plan_permissions_for_investigator_only(self):
         for agent, expected in (("investigator", "plan"), ("intake", "auto")):

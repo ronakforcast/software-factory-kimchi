@@ -19,8 +19,9 @@ GitHub Issue (labeled "factory")
        │
        ▼
    ┌──────────────┐  auto, read-only (plan mode)
-   │ Investigate  │────────────→ investigation.md; NO-CHANGE ends the job,
-   └──────────────┘              NEEDS-INFO parks it; CONTINUE goes to spec
+   │ Investigate  │────────────→ the report spawn writes to investigation.md;
+   └──────────────┘              NO-CHANGE ends the job, NEEDS-INFO parks it,
+                                  CONTINUE goes to spec
        │
        ▼
    ┌────────┐  auto
@@ -586,7 +587,7 @@ The GitHub Action needs a token with `project` scope:
 | Agent | Model source | Purpose |
 |-------|--------------|---------|
 | Intake | `auto` (`models.json` default) | Reasoning, scope decisions |
-| Investigator | `auto` (`models.json` default) | Read-only claim verification before spec |
+| Investigator | `auto` (`models.json` default) | Read-only claim verification before spec; its reply becomes `investigation.md` |
 | Spec Writer | `auto` (`models.json` default) | Architecture, planning |
 | Builder | `auto` (`models.json` default) | Implementation |
 | Code Reviewer | `config.json` risk default | Fast code review |
@@ -618,7 +619,7 @@ opt-in mode. The evals are intentionally not part of `factory/checks.sh`.
 ```
 .kimchi/
   skills/factory/SKILL.md    # Orchestrator
-  agents/                    # Agent definitions, including investigator.md (read-only)
+  agents/                    # Agent definitions, including investigator.md (read-only, replies with its report)
 .github/workflows/
   factory-board.yml          # Auto-sync to GitHub Projects
   evals.yml                  # Offline agent-behavior evals on push/PR

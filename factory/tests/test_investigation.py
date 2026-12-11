@@ -21,6 +21,12 @@ ROUTE_SPEC = importlib.util.spec_from_loader(ROUTE_LOADER.name, ROUTE_LOADER)
 route = importlib.util.module_from_spec(ROUTE_SPEC)
 ROUTE_LOADER.exec_module(route)
 
+SPAWN_LOADER = importlib.machinery.SourceFileLoader(
+    "factory_spawn_investigation", str(ROOT / "factory/bin/spawn"))
+SPAWN_SPEC = importlib.util.spec_from_loader(SPAWN_LOADER.name, SPAWN_LOADER)
+spawn = importlib.util.module_from_spec(SPAWN_SPEC)
+SPAWN_LOADER.exec_module(spawn)
+
 JOB_ID = "026-investigate"
 ACCEPT_INTAKE = ("DECISION: ACCEPT\nRISK: medium\nCOMPLEXITY: medium\nSURFACES: ui\n"
                  "RESCOPED: no\n\n## Summary\n- Fine as scoped.\n\n## Scope\nBuild the widget.\n\n## Why\nClear.\n")
@@ -294,6 +300,130 @@ class AdvanceTests(unittest.TestCase):
             self.assertIn("failure 4", decision)
 
 
+class LauncherReportTests(unittest.TestCase):
+    """The launcher's captured reply is what makes the artifact exist.
+
+    A plan-mode agent cannot write files, so the launcher writes the report
+    from the session's reply. These tests cover that path end to end: the
+    launcher produces the artifact and the stage validation accepts it.
+    """
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        # The launcher looks for the job under <repo>/factory/jobs/<id>.
+        self.jobs = self.root / "factory" / "jobs"
+        self.jobs.mkdir(parents=True)
+        self.dir = self.jobs / JOB_ID
+        self.dir.mkdir()
+        self.worktree = self.root / "worktree"
+        for name, value in (("JOBS", self.jobs), ("RETRIES", ROOT / "factory" / "retries.json")):
+            patcher = mock.patch.object(job_script, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        mock.patch.object(job_script, "comment").start()
+        mock.patch.object(job_script, "label").start()
+        mock.patch.object(
+            job_script, "run", return_value=SimpleNamespace(returncode=0)).start()
+        mock.patch.object(job_script, "write_issue_md").start()
+        mock.patch.object(job_script, "require_factory_admission").start()
+        mock.patch.object(job_script, "gh_json", return_value={"isDraft": False}).start()
+        mock.patch.object(job_script, "gh").start()
+        mock.patch.object(job_script, "publish_cost").start()
+        mock.patch.object(job_script, "publish_progress").start()
+        mock.patch.object(job_script, "transcript_usage", return_value=(0.0, 0)).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def make_repo(self):
+        repo = self.root
+        (repo / ".kimchi" / "agents").mkdir(parents=True, exist_ok=True)
+        (repo / ".kimchi" / "agents" / "investigator.md").write_text("investigator contract\n")
+        return repo
+
+    def make_job(self, stage="investigate"):
+        (self.dir / "intake.md").write_text(ACCEPT_INTAKE)
+        job = {
+            "id": JOB_ID, "issue": 55, "title": "Investigation station",
+            "pr": None, "pr_url": None, "branch": f"factory/{JOB_ID}",
+            "worktree": str(self.worktree), "stage": stage, "round": 0,
+            "round_limit": 3,
+            "intake": {"decision": "ACCEPT", "risk": "medium", "complexity": "medium",
+                       "surfaces": ["ui"], "rescoped": False},
+            "agents": {"reviewers": {"code": "auto"}}, "gate": None, "reviews": {},
+            "retries": [], "retry_active": {}, "cost_usd": 0.0, "tokens_total": 0,
+            "started": "2026-01-01T00:00:00Z", "ended": None,
+        }
+        job_script.save(job)
+        return job
+
+    def spawn_investigator(self, reply, repo):
+        def fake_run(command, **kwargs):
+            return mock.Mock(returncode=0, stdout=reply)
+
+        with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(spawn, "route_model", return_value="auto"):
+            return spawn.main(["investigator", JOB_ID], repo=repo, task="look around")
+
+    def test_the_launcher_writes_the_report_the_stage_validates(self):
+        repo = self.make_repo()
+        job = self.make_job()
+        reply = report()
+        self.assertEqual(self.spawn_investigator(reply, repo), 0)
+
+        written = (self.dir / "investigation.md").read_text()
+        self.assertEqual(written, reply.strip() + "\n")
+        self.assertTrue(written.startswith("OUTCOME: CONTINUE"))
+
+        job_script.advance(job, "spec")
+        self.assertEqual(job["stage"], "spec")
+
+    def test_a_launcher_report_without_an_outcome_is_a_retryable_failure(self):
+        repo = self.make_repo()
+        job = self.make_job()
+        self.assertEqual(self.spawn_investigator("I ran out of time.\n", repo), 0)
+
+        with self.assertRaisesRegex(job_script.ExecutionError, "no OUTCOME header"):
+            job_script.advance(job, "spec")
+        self.assertEqual(job_script.load(JOB_ID)["stage"], "investigate")
+
+    def test_a_failed_run_leaves_no_report_to_validate(self):
+        repo = self.make_repo()
+        job = self.make_job()
+
+        def fake_run(command, **kwargs):
+            return mock.Mock(returncode=3, stdout=report())
+
+        with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(spawn, "route_model", return_value="auto"):
+            self.assertEqual(spawn.main(["investigator", JOB_ID], repo=repo, task="x"), 3)
+
+        with self.assertRaisesRegex(job_script.ExecutionError, "doesn't exist"):
+            job_script.advance(job, "spec")
+        self.assertEqual(job_script.load(JOB_ID)["stage"], "investigate")
+
+    def test_a_retried_run_cannot_reuse_the_previous_report(self):
+        repo = self.make_repo()
+        job = self.make_job()
+        self.assertEqual(self.spawn_investigator(report(), repo), 0)
+        self.assertTrue((self.dir / "investigation.md").exists())
+
+        # The run crashes: its reply never becomes a report.
+        def fake_run(command, **kwargs):
+            return mock.Mock(returncode=3, stdout=report())
+
+        with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(spawn, "route_model", return_value="auto"):
+            spawn.main(["investigator", JOB_ID], repo=repo, task="x")
+
+        self.assertFalse((self.dir / "investigation.md").exists())
+        self.assertTrue((self.dir / "investigation-1.md").exists())
+        with self.assertRaisesRegex(job_script.ExecutionError, "doesn't exist"):
+            job_script.advance(job, "spec")
+
+
 class ContractAndSurfaceTests(unittest.TestCase):
     def read(self, *parts):
         return ROOT.joinpath(*parts).read_text()
@@ -316,8 +446,14 @@ class ContractAndSurfaceTests(unittest.TestCase):
             self.assertIn(heading, text)
         self.assertIn("positive evidence", text)
         self.assertIn("security vulnerabilities", text)
-        self.assertIn("reply with one line", text)
-        self.assertIn("OUTCOME:", "\n".join(text.rstrip().splitlines()[-2:]))
+        # The agent replies with the report; the factory writes the file.
+        self.assertIn("Your reply **is** the report", text)
+        self.assertIn("never write that file yourself", text)
+
+    def test_investigator_contract_reports_the_read_only_boundary(self):
+        text = self.read(".kimchi", "agents", "investigator.md")
+        self.assertIn("plan mode", text)
+        self.assertIn("cannot edit or write files", text)
 
     def test_spec_writer_consumes_the_report_when_present(self):
         text = self.read(".kimchi", "agents", "spec-writer.md")

@@ -25,7 +25,8 @@ intake (auto)      → ACCEPT (scope possibly changed) | NEEDS-INFO | REJECT, po
 route (script)     → reviewers/models via config.json + models.json; optional strict size/execution classifier
                      (post-build, `route paths` applies optional path_reviewers glob rules)
 worktree           → factory/<job-id> from origin/<base>
-investigator (auto)→ read-only investigation.md; NO-CHANGE ends the job, NEEDS-INFO parks it
+investigator (auto)→ read-only; replies with the report spawn writes to investigation.md
+                     NO-CHANGE ends the job, NEEDS-INFO parks it
 spec-writer (auto) → spec.md
 builder (auto)     → ordinary Agent, or high-complexity Ferment one-shot
                      commits; generates the initial draft body and refreshes it every round
@@ -72,7 +73,8 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/jobs/<job-id>/sessions/         controlled Kimchi JSONL transcripts for every agent
 <repo>/factory/jobs/<job-id>/issue.md          the issue, quoted as data
 <repo>/factory/jobs/<job-id>/intake.md         intake's decision, scope, risk, surfaces
-<repo>/factory/jobs/<job-id>/investigation.md  the investigator's report; archived as investigation-<k>.md on re-entry
+<repo>/factory/jobs/<job-id>/investigation.md  the investigator's report, written by spawn from the session reply;
+                                  archived as investigation-<k>.md on re-entry and on a retry
 <repo>/factory/jobs/<job-id>/spec.md
 <repo>/factory/jobs/<job-id>/build.md
 <repo>/factory/jobs/<job-id>/round-<N>/checks.md        the gate's verdict for round N
@@ -204,14 +206,24 @@ the prompt as literal argv to `kimchi -p`, uses the job's absolute
 `KIMCHI_PERMISSIONS=auto`, and syncs the job after the session exits. The
 exception is the investigator: spawn enforces its read-only boundary with
 `KIMCHI_PERMISSIONS=plan`, `--plan --no-approve` (plan mode; no repo can
-escalate its own permissions) and `--deny-tool web_fetch,web_search`, instead
-of `--approve`. It runs
+escalate its own permissions) and `--deny-tool web_fetch,web_search,curl,wget`,
+instead of `--approve`. It runs
 in the job worktree by default; pass `--cwd <repo>` for intake. The Ferment
 launcher supplies the same session option itself. When the separate
 `factory/mcp.json` policy is enabled, both launchers also append exactly one
 `--mcp-config <resolved-path>` pair; a missing or disabled policy adds nothing.
 Create the sessions directory first when resuming a pre-sessions job. Never ask
 agents to write progress files.
+
+The investigator is also the one agent whose artifact is not written by the
+agent. Plan mode blocks every write, so it cannot write `investigation.md`
+itself. Instead the investigator **replies with the report** and `spawn`
+captures the headless run's stdout and writes it to
+`<job folder>/investigation.md`. The launcher archives any earlier report as
+`investigation-<k>.md` before the run, so only the current attempt's report can
+validate the stage, and it writes no report when the run fails. Never ask the
+investigator to write a file, and never hand-write its report: a missing or
+malformed report is a retryable execution failure, not a verdict.
 
 For every new intake, investigator, spec-writer, builder and approver launch,
 run `factory/bin/route model <agent>` and pass its output as `--model`. This
@@ -389,9 +401,12 @@ When it returns a valid decision, read it:
 
 **investigate.** Spawn `investigator` with `factory/bin/spawn investigator <id>
 --model <model>` and `<header>`. The launcher itself restricts the session to
-plan mode (`--plan --no-approve --deny-tool web_fetch,web_search`,
+plan mode (`--plan --no-approve --deny-tool web_fetch,web_search,curl,wget`,
 `KIMCHI_PERMISSIONS=plan`), so the investigator can read, grep, list and run
 read-only checks but never edit, write, approve itself, or reach the network.
+Because plan mode also blocks writing, the investigator replies with the
+report and `spawn` captures the reply into `<job folder>/investigation.md`;
+never ask it to write the file yourself.
 On an agent failure or missing or malformed `investigation.md`, use **Handling
 execution failures** with stage `investigate`; never treat a missing or
 malformed report as a verdict. When it returns a valid report, read
@@ -408,8 +423,10 @@ malformed report as a verdict. When it returns a valid report, read
 
 Re-entering the stage (after a needs-info answer) archives the previous
 `investigation.md` as `investigation-<k>.md`; a stale report never validates a
-re-run. The spec-writer reads `investigation.md` when present as evidence, but
-intake's scope stays binding.
+re-run. The same happens on a retry: `spawn` archives the previous report
+before every investigator run, so a crashed run never leaves a report that
+could validate a later transition. The spec-writer reads `investigation.md`
+when present as evidence, but intake's scope stays binding.
 
 **spec.** Launch `spec-writer` with `factory/bin/spawn spec-writer <id> --model <model>` and `<header>`. On an agent failure or missing
 `spec.md`, use the shared failure procedure with stage `spec`. When it returns
