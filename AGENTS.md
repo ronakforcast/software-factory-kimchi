@@ -243,6 +243,60 @@ local fallback reason and continue normally. `job summary` and both board layout
 decision. Classifier output never controls Ferment; intake complexity `high` remains its only
 selector. See README.md for the response schema and policy details.
 
+### Path-based reviewer routing
+
+The initial route after intake still selects reviewers from risk and surfaces. Optionally,
+an operator can add a top-level `path_reviewers` object to `factory/config.json` (a
+protected path no factory job ever edits) mapping case-sensitive globs to reviewer lists:
+
+```json
+{
+  "path_reviewers": {
+    "src/auth/**": ["security"],
+    "src/components/**": ["ui", "ux"],
+    "*.sql": ["security"],
+    "Dockerfile*": ["security"]
+  }
+}
+```
+
+Patterns without `/` match the basename at any depth (`*.sql` matches
+`db/migrations/001.sql`; `Dockerfile*` matches `Dockerfile` and `Dockerfile.dev`); patterns
+with `/` are anchored at the repository root, where `**` spans directories (`src/auth/**`
+matches `src/auth/login.py` and `src/auth/session/refresh.py`) and `*` stays inside one
+segment. Matching is case-sensitive.
+
+After every `STATUS: READY` build reaches the gate, and again on every gate PASS before
+`job advance <id> review`, the orchestrator runs `factory/bin/route paths <id>`. It reads the
+complete committed PR diff (`origin/<base>...HEAD`) — never untracked files or only the
+latest commit — and reroutes:
+
+- each changed path starts with the risk-derived reviewers; every matching rule contributes
+  its list, and the deduplicated union replaces the risk names for that path
+  (`src/auth/seed.sql` matching both `src/auth/**` and `*.sql` unions both lists);
+- unmatched paths keep the risk reviewers, so `code` disappears from the PR-wide selection
+  only when every changed path has a matching rule whose selection omits it;
+- reviewers required by intake `surfaces` (for example `ui` always adds `ux` and `ui`) are
+  mandatory additions and can never be removed by a rule;
+- all selected reviewers review the whole PR — reviewers are never assigned file subsets.
+
+Models keep their existing sources: `code` uses the risk baseline, and `security`, `ui` and
+`ux` use their configured surface baselines when selected without that intake surface. A
+`models.json` `reviewer-<name>` override (including `auto`) always wins, and overrides never
+change which reviewers run.
+
+The saved `job.json` keeps `agents.reviewers` as the map reviewers are spawned from, plus an
+`agents.routing` audit for the current round and commit: every changed path, its matched
+patterns, its risk/default versus selected reviewers, the mandatory surface additions, the
+final reviewer names, and human-readable `reasons` explaining each override, retained default
+and no-match decision. `factory/bin/job` accepts that update only while the job is in
+`gate`, validates it against the current round and `HEAD`, and refuses a review transition
+that would use stale routing. Routing the same round and commit is idempotent; a new round
+replaces the old evidence instead of appending to it. Reviewer retries and resumes inside a
+started review round reuse the saved map. Malformed rules (non-object maps, empty patterns,
+empty or non-list values, unknown or duplicate reviewer names) fail with a clear diagnostic
+before any state changes.
+
 ## Project Structure
 
 ```
@@ -276,6 +330,7 @@ factory/
   bin/ferment                 literal-argv one-shot Ferment launcher for complex builds
   bin/gate                    reconstructs the job tree remotely → round-N/checks.md
   bin/route                   reviewers plus optional size/execution classification
+  bin/reviewer_routing.py     glob rules, path selection and routing reasons (no state writes)
   dashboard.html              the board
   repos.json                 optional read-only registry of local checkouts
 ```
