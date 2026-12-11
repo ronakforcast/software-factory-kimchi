@@ -274,6 +274,14 @@ minutes** under the default configuration. Only execution failures retry; a
 negative gate, review, build or approver verdict still follows the normal
 build-round workflow.
 
+After a reviewer or approver exits successfully, `factory/bin/job verify`
+checks the exact first line of its current-round review or `decision.md`
+without changing state. A missing or malformed artifact gets one targeted
+`job retry ... --artifact` resume with normal backoff and an independent
+persisted counter; crashes and tool failures keep the generic budgets above.
+A second artifact failure uses the controlled `needs-human` escalation,
+preserves other valid reviews, and does not consume a build round.
+
 `factory/models.json` defaults intake, spec-writer, builder and approver to
 Kimchi's `auto` model. Its `overrides` map can pin any agent to a complete
 model ID. The orchestrator resolves the four pipeline stages with

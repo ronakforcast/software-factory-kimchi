@@ -179,6 +179,16 @@ negative verdicts do not: gate failures, review changes, blocked builds and
 approver escalations continue to use the existing build-round workflow rather
 than consuming retry attempts.
 
+After a reviewer or approver exits successfully, `factory/bin/job verify`
+checks its exact artifact header without changing job state. A missing or
+malformed current-round review or `decision.md` gets one targeted
+`job retry ... --artifact` recovery, with normal backoff and a counter
+independent of execution retries. The recovery prompt tells only the
+responsible agent to write its absolute output path. A second verification
+failure uses the existing controlled `needs-human` escalation, preserves other
+valid reviews, and consumes no build round. Persisted counters survive
+orchestrator restarts.
+
 ## Quick Start
 
 ```bash

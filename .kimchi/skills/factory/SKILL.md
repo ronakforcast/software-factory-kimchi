@@ -276,8 +276,11 @@ only risk and surfaces.
 ## Handling execution failures
 
 Use this same procedure at every stage when an Agent crashes or times out, a
-tool fails, an expected agent output is missing or malformed, `factory/bin/job`
-exits 2, or `factory/bin/gate` exits 2. Call one of:
+tool fails, an intake, spec or build output is missing or malformed,
+`factory/bin/job` exits 2, or `factory/bin/gate` exits 2. A successfully
+completed reviewer or approver with a missing or malformed artifact instead
+uses the bounded artifact-recovery procedure below. For execution failures,
+call one of:
 
 ```bash
 factory/bin/job retry <id> <stage> "<concise tool/stderr error>"
@@ -311,6 +314,17 @@ each entry has `stage`, `round`, `target`, `error`, `failed_at`, `max_retries`,
 entry has no scheduled delay. Active counters are separate and cleared on
 transitions.
 
+Review and approval artifacts use `factory/bin/job verify <id> review
+[--target <reviewer>]` or `factory/bin/job verify <id> approve`. Verification
+is read-only and requires exact first lines: `VERDICT: PASS` or
+`VERDICT: CHANGES` for a current-round review, and `APPROVE` or `ESCALATE` for
+`decision.md`. A failed verification after an otherwise successful agent exit
+uses `job retry` with `--artifact`. These entries additionally record
+`artifact: true`, have `max_retries: 1`, and use the independent
+`retry_active.artifact_targets` counter; generic `targets` counters and
+configured execution budgets are unchanged. Artifact recovery uses the same
+configured backoff and the same persisted-before-sleep guarantees.
+
 Never call `job retry` for a deterministic `job` refusal (exit 1), gate exit
 1/FAIL, `NEEDS-INFO`, `REJECT`, `STATUS: BLOCKED`, reviewer `CHANGES`, approver
 `ESCALATE`, a merge conflict, or a post-sync gate failure. Their transitions
@@ -322,6 +336,9 @@ a validation or transition refusal.
 history and `retry_active`, re-enters the current stage, and does not reset a
 budget merely because the old session stopped. Continue the failed operation
 with its remaining budget; no durable timer survives a kill during backoff.
+This also applies to `artifact_targets`: verify the existing artifact first,
+preserve it if valid, and never grant a fresh artifact recovery just because
+the previous orchestrator stopped.
 
 ## Advancing a job
 
@@ -396,12 +413,34 @@ incrementally for the watcher's gate-only test output.
 bash turn**, so they run as parallel background sessions:
 `factory/bin/spawn reviewer-<r> <id> --model <model> < <prompt-file>`, model
 from the same map (use full Kimchi model ID like `kimchi-dev/glm-5.3-flash`),
-prompt `<header> Review round <N>.` plus the port for `ux` and `ui`. 
-**WAIT FOR ALL.** On a reviewer failure or invalid verdict, use the shared
-failure procedure with stage `review` and that reviewer as `--target`; keep
-other valid verdicts. Each time one finishes successfully, run
-`factory/bin/job sync <id>` so the dashboard fills in. When every reviewer has
-finished:
+prompt `<header> Review round <N>.` plus the port for `ux` and `ui`.
+**WAIT FOR ALL.** A reviewer crash, timeout or launcher failure uses the
+shared execution-failure procedure with stage `review` and that reviewer as
+`--target`. After each reviewer exits successfully, while the others may still
+be running, verify only its artifact:
+
+```bash
+factory/bin/job verify <id> review --target <r>
+```
+
+On its first verification failure, run
+`factory/bin/job retry <id> review --target <r> --artifact "<verification error>"`.
+On `RETRY`, resume only reviewer `<r>` with its saved model and usual job
+header and prompt:
+`<header> Review round <N>. Write the file <absolute job folder>/round-<N>/review-<r>.md. Its first line must be exactly VERDICT: PASS or VERDICT: CHANGES.`
+Do not launch or modify any other reviewer. After that agent exits
+successfully, verify the same target again. Continue normally if it is valid;
+on a second failure, invoke the same `--artifact` retry command, which returns
+`EXHAUSTED` and uses the controlled escalation to `needs-human`. The generated
+decision names the artifact, stage, round, reviewer, required headers and the
+failed single recovery; all other valid reviews remain byte-for-byte intact.
+Never schedule a third attempt.
+
+After a target passes, run `factory/bin/job sync <id>` so the dashboard fills
+in. Once every routed reviewer has completed, use untargeted
+`factory/bin/job verify <id> review` as a final pre-advance check (or during
+orchestrator recovery), never to invalidate a completed target while peers
+are still running. Then:
 
 - all PASS: `factory/bin/job advance <id> approve`, then launch `approver`
   with `factory/bin/spawn approver <id> --model <model>` and
@@ -410,9 +449,23 @@ finished:
   refuses because this was the last round), then resume the builder:
   `Round <N-1> reviews are in round-<N-1>/. Address every VERDICT: CHANGES, push, and update build.md for round <N>.`
 
-**approve.** On an approver failure or missing or malformed `decision.md`, use
-the shared failure procedure with stage `approve`. When it returns a valid
-decision, read `decision.md`'s first line:
+**approve.** An approver crash, timeout or launcher failure uses the shared
+execution-failure procedure with stage `approve`. After it exits successfully,
+and before reading its verdict, run:
+
+```bash
+factory/bin/job verify <id> approve
+```
+
+On the first failure, run
+`factory/bin/job retry <id> approve --artifact "<verification error>"`. On
+`RETRY`, resume only the approver with its routed model and usual job header:
+`<header> PR: #<pr>. Final round: <N>. Write the file <absolute job folder>/decision.md. Its first line must be exactly APPROVE or ESCALATE.`
+After it exits successfully, run the same verification again. A valid file
+continues below; a second failure uses the same `--artifact` retry command and
+returns `EXHAUSTED`, writing the normal controlled `ESCALATE` decision and
+moving to `needs-human` without another approver or a build-round increment.
+Read a valid `decision.md`'s first line:
 
 - `APPROVE`: `factory/bin/job merge <id>`. It syncs the branch with the base,
   runs the gate again, pushes, and merges the PR, ending in `merged`. Exit 2
@@ -460,10 +513,16 @@ stopped. For a `resume` job, run its stage's step again: `intake` and `spec`
 launch a new session; `build` resumes its selected path: an ordinary builder is
 told it is resuming (it reads `build.md` and `git log`), while high complexity
 runs `factory/bin/ferment <id> --resume` to attach the saved nonterminal UUID;
-`gate` runs the gate; `review` launches only the reviewers whose
-`review-<r>.md` is missing in the current round; `approve` launches a new
-approver session; `merging` runs `factory/bin/job merge <id>`. A `needs-info` job the author has answered shows
-as `resume`: run `factory/bin/job advance <id> intake` and go to **intake**.
+`gate` runs the gate. For `review`, first run targeted verification for every
+routed reviewer in the current round. Preserve every valid review and never
+relaunch its reviewer; for each unresolved missing or malformed target, use
+the review `--artifact` path above. Its persisted `artifact_targets` count
+decides whether that target gets its single recovery or immediately exhausts.
+For `approve`, verify `decision.md` before launching anything, then either
+follow its valid verdict or use the approve `--artifact` path with its
+persisted count. `merging` runs `factory/bin/job merge <id>`. A `needs-info`
+job the author has answered shows as `resume`: run
+`factory/bin/job advance <id> intake` and go to **intake**.
 
 ## /factory run <n>
 
