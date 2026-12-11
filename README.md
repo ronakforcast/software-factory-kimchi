@@ -34,8 +34,8 @@ GitHub Issue (labeled "factory")
    └────────┘
        │
        ▼
-   ┌────────┐  checks.sh
-   │  Gate  │────────────→ Lint/Test/Build
+   ┌────────┐  checks.sh + release-checks.sh (UI jobs)
+   │  Gate  │────────────→ Lint/Test/Build + E2E evidence
    └────────┘
        │
        ▼
@@ -501,7 +501,8 @@ Workspace](https://docs.kimchi.dev/docs/coding-workspaces-api.md) when
 worktree** otherwise. The remote path reconciles the `factory-ci` template,
 creates one workspace, reconstructs the exact job tree from the configured base
 plus a binary patch, verifies its Git tree, and runs the main checkout's
-`factory/checks.sh`. Provisioning, cloning, patching, tree-verification,
+`factory/checks.sh` and, for UI jobs after it passes, `factory/release-checks.sh`.
+Provisioning, cloning, patching, tree-verification,
 execution, and cleanup failures fail the gate.
 
 Install the host dependency and configure the environment:
@@ -597,7 +598,9 @@ To use this factory in another repo:
 
 3. **Add PROJECT_TOKEN secret** (see below)
 
-4. **Edit `factory/checks.sh`** with your repo's test commands
+4. **Edit `factory/checks.sh`** with your repo's test commands, and
+   `factory/release-checks.sh` with slow E2E/agentic checks (run by the gate
+   for UI jobs only, after the fast tier passes)
 
 ## Setup PROJECT_TOKEN
 
@@ -673,6 +676,7 @@ factory/
   retries.json               # Execution retry budgets and backoff
   models.json                # Pipeline auto default and per-agent overrides
   checks.sh                  # Your test/lint/build commands
+  release-checks.sh          # Slow E2E/agentic checks for UI jobs (after checks.sh passes)
   brain.md                   # Operator-curated agent memory injected into prompts
   workspace.json             # Resources, registry egress, and secret reference
   requirements.txt           # Pinned synchronous WebSocket client

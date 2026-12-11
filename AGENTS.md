@@ -14,7 +14,9 @@ This is a fresh project. Add your project-specific setup instructions here:
 
 ## Validation Commands
 
-Add your project's test, lint, and build commands to `factory/checks.sh`.
+Add your project's test, lint, and build commands to `factory/checks.sh`, and
+slow E2E/agentic checks to `factory/release-checks.sh` (the gate runs those
+for UI jobs only, after the fast tier passes).
 Run the execution-retry regression tests with:
 
 ```bash
@@ -46,7 +48,8 @@ and the failure taxonomy.
 `/factory run` builds every open GitHub issue labeled `factory` through
 intake → spec → build → gate → review → approve, one PR per issue. State is in
 `factory/jobs/` (gitignored); `factory/bin/job` is its only writer. Checks:
-`factory/checks.sh`. Budget controls live in `factory/budget.json`: optional
+`factory/checks.sh`, plus the slow `factory/release-checks.sh` tier for UI
+jobs. Budget controls live in `factory/budget.json`: optional
 per-job, UTC daily and ISO-weekly limits, all disabled by default, with 80%
 warnings. Exhausted factory budgets hold only new work and needs-info resumes;
 running jobs finish. Over-budget jobs wait for a higher per-job limit or
@@ -93,6 +96,22 @@ support `resources.gpu`. Workspace creation, transport, source verification,
 and cleanup failures fail the gate. Every created workspace is deleted in all
 outcomes, and a deletion failure fails an otherwise passing gate. See the
 [Remote Workspaces API](https://docs.kimchi.dev/docs/coding-workspaces-api.md).
+
+### Two-tier gate
+
+The gate runs two tiers, both resolved from the main checkout so a branch can
+never change the checks it is judged by. The fast tier is `factory/checks.sh`.
+After it passes, the gate runs `factory/release-checks.sh` — the slow
+E2E/agentic tier — through the same execution path, but only for jobs whose
+recorded `intake.surfaces` include `ui`; non-UI jobs, a missing or
+comment-only script and a failed fast tier each get an explicit skip line in
+the report, never silence. The release log plus any screenshots or videos the
+script writes into the round's `RELEASE_EVIDENCE_DIR` directory are kept
+under `round-N/release/` and summarized in the `## Release checks` section of
+`round-N/checks.md`; a non-zero release exit fails the gate exactly like a
+failed fast check. PR evidence still flows through the build's
+`## Screenshots` section via `factory/bin/pr-body` (committed or absolute-URL
+images); the PR-body generator itself is unchanged.
 
 ### MCP tool integration
 
@@ -290,8 +309,8 @@ spec-writer (auto) → spec.md
 builder (auto) → ordinary Agent, or high-complexity one-shot Ferment
                 commits, pushes, writes build.md, generates/refreshes a draft PR
         ▼            ▲
-gate (script) ─FAIL──┤  factory/checks.sh; no reviewer runs on a failing build
-        ▼ PASS       │
+gate (script) ─FAIL──┤  factory/checks.sh, then release-checks.sh (UI jobs only);
+        ▼ PASS       │  no reviewer runs on a failing build
 reviewers ─CHANGES───┘  code from risk, + ux & ui on UI changes, + security (config defaults)
         ▼ all PASS
 approver (auto) ── APPROVE  → sync with main, gate again, gh pr merge
@@ -402,6 +421,7 @@ factory/
   budget.json                 opt-in per-job, UTC daily and ISO-weekly cost limits
   models.json                 pipeline default (auto) and per-agent model overrides
   checks.sh                   your repo's checks (add your commands here)
+  release-checks.sh           slow E2E/agentic checks for UI jobs (after checks.sh passes)
   brain.md                    operator-curated agent memory injected into every launch
   workspace.json              isolated workspace resources, egress, and secret reference
   requirements.txt            pinned synchronous WebSocket client
