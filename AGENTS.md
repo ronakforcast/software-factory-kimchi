@@ -132,6 +132,29 @@ credentials, and legacy global transcripts are never stored or scanned. This
 is telemetry only: no rate limiting, success/latency metrics, dashboards, or
 built-in Jira/Slack/Confluence connectors.
 
+### Factory brain
+
+`factory/brain.md` is the operator-curated memory every pipeline agent is
+told at launch: build quirks, verification gotchas and recurring review
+findings. Both launchers merge it into the agent's single
+`--append-system-prompt` value through `factory/bin/brain_policy.py`, capped
+at 200 lines with a truncation marker; a missing, unreadable or over-cap
+brain never fails a launch. Agents never write it: the gate fails any branch
+that modifies, deletes or renames an existing `factory/brain.md` (adding one
+where none exists is allowed, so a fresh repo can bootstrap). Only the
+operator edits it, directly or through a merged PR, and its content never
+comes from issue text or other untrusted sources.
+
+Run `factory/bin/brain check` to report stale path references in AGENTS.md,
+`.kimchi/agents/*.md` and `.kimchi/skills/factory/SKILL.md` plus the brain's
+line count. `factory/bin/brain apply` rewrites stale references that have
+exactly one close match among existing repo paths and leaves ambiguous or
+unmatched ones untouched. `factory/bin/brain apply --open-pr` is the
+operator-only mode that commits the applied doc fixes on the
+factory/brain-freshness branch, pushes and opens a draft PR against the
+configured base branch; `check` and plain `apply` never run git or gh and
+never read anything under the gitignored factory/jobs/ state directory.
+
 ### Using GitHub as Your Board (No localhost needed!)
 
 Instead of running a local dashboard, use GitHub's built-in views:
@@ -355,14 +378,18 @@ factory/
   budget.json                 opt-in per-job, UTC daily and ISO-weekly cost limits
   models.json                 pipeline default (auto) and per-agent model overrides
   checks.sh                   your repo's checks (add your commands here)
+  brain.md                    operator-curated agent memory injected into every launch
   workspace.json              isolated workspace resources, egress, and secret reference
   requirements.txt            pinned synchronous WebSocket client
   tests/test_mcp.py           offline MCP usage and transcript tests
   tests/test_workspace.py     offline workspace lifecycle and security tests
+  tests/test_brain.py         offline brain injection, write-gate, and freshness tests
   bin/workspace.py            Kimchi API, source transport, remote PTY, and cleanup
   bin/spawn                   runs each factory agent as a headless Kimchi session
   bin/mcp_policy.py           shared MCP policy validation and literal argv
   bin/pr-body                 deterministic PR-body generation from specs, diffs and build evidence
+  bin/brain_policy.py         shared brain injection into agent system prompts
+  bin/brain                   paved-path freshness: check, apply, apply --open-pr
   bin/job                     the only writer of job.json; refuses illegal moves; merges
   bin/ferment                 literal-argv one-shot Ferment launcher for complex builds
   bin/gate                    reconstructs the job tree remotely → round-N/checks.md
