@@ -243,6 +243,53 @@
   }
   .md .summary ul { margin: 0 0 .6em; }
 
+  /* Analytics */
+  .view-nav { display: flex; gap: 14px; margin-left: auto; }
+  .view-nav a { color: var(--muted); font: 12px var(--mono); text-decoration: none; }
+  .view-nav a:hover, .view-nav a:focus { color: var(--active); }
+  .analytics { padding: 28px 32px 40px; border-top: 1px solid var(--line); scroll-margin-top: 16px; }
+  .analytics-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
+  .analytics h2 { margin: 0; font-size: 18px; }
+  .analytics h3 { margin: 24px 0 8px; font-size: 15px; }
+  .analytics-generated { margin: 3px 0 0; color: var(--muted); font: 11px var(--mono); }
+  .analytics-controls { display: flex; gap: 8px; flex-wrap: wrap; }
+  .analytics-controls button {
+    border: 1px solid var(--line); border-radius: 6px; background: var(--card);
+    padding: 6px 10px; cursor: pointer; font: 11px var(--mono);
+  }
+  .analytics-controls button:hover { border-color: var(--active); }
+  .analytics-controls button:disabled { opacity: .55; cursor: wait; }
+  .analytics-controls button:focus-visible { outline: 2px solid var(--active); outline-offset: 2px; }
+  .analytics-warning {
+    margin-top: 12px; padding: 10px 12px; border: 1px solid var(--changes);
+    border-radius: 8px; color: var(--changes); font: 11px/1.6 var(--mono); overflow-wrap: anywhere;
+  }
+  .analytics-content { margin-top: 16px; }
+  .analytics-note { color: var(--muted); font-size: 12px; max-width: 1000px; }
+  .analytics-note code, .analytics-empty-state code { color: var(--active); font-family: var(--mono); }
+  .analytics-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin: 14px 0; }
+  .analytics-kpi { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+  .analytics-kpi span { display: block; color: var(--muted); font-size: 11px; }
+  .analytics-kpi strong { display: block; margin-top: 3px; font: 22px var(--mono); }
+  .analytics-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 12px; }
+  .analytics-table-wrap { overflow-x: auto; margin: 10px 0 18px; border: 1px solid var(--line); border-radius: 8px; }
+  .analytics-table { border-collapse: collapse; width: 100%; font: 11px/1.5 var(--mono); }
+  .analytics-table caption { padding: 10px 12px; text-align: left; color: var(--text); font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  .analytics-table th, .analytics-table td { padding: 7px 12px; border-top: 1px solid var(--line); text-align: left; vertical-align: middle; }
+  .analytics-table th { color: var(--muted); font-weight: 400; white-space: nowrap; }
+  .analytics-table td { color: var(--text); }
+  .analytics-value { display: inline-block; min-width: 24px; }
+  .analytics-bar { display: inline-block; width: 72px; height: 5px; margin-left: 8px; background: var(--line); vertical-align: middle; }
+  .analytics-bar span { display: block; height: 100%; background: var(--active); }
+  .analytics-empty { color: var(--faint); }
+  .analytics-empty-state { padding: 16px; border: 1px dashed var(--line); border-radius: 8px; color: var(--muted); }
+  .analytics-empty-state h3 { margin-top: 0; }
+  @media (max-width: 640px) {
+    .view-nav { order: 3; width: 100%; }
+    .analytics { padding: 24px 16px 32px; }
+    .analytics-table th, .analytics-table td { padding: 6px 8px; }
+  }
+
   footer {
     padding: 0 32px 32px; font-family: var(--mono); font-size: 11px; color: var(--faint);
     display: flex; gap: 20px; flex-wrap: wrap;
@@ -276,6 +323,7 @@
 <body>
 <header>
   <h1>Software Factory (Kimchi)</h1>
+  <nav class="view-nav" aria-label="Dashboard views"><a href="#board">Board</a><a href="#analytics">Analytics</a></nav>
   <div class="status" id="status">connecting…</div>
 </header>
 <div id="banner"></div>
@@ -291,6 +339,22 @@
   <div class="running-grid" id="running"></div>
 </section>
 <main class="board" id="board"></main>
+<section class="analytics" id="analytics" aria-labelledby="analytics-title">
+  <div class="analytics-head">
+    <div>
+      <h2 id="analytics-title">Analytics</h2>
+      <p class="analytics-generated" id="analytics-generated">Loading snapshots…</p>
+    </div>
+    <div class="analytics-controls">
+      <button type="button" id="analytics-reload" title="Re-fetch generated snapshots; this does not run the metrics command">Reload snapshot</button>
+      <button type="button" id="analytics-export-json" disabled>Export JSON</button>
+      <button type="button" id="analytics-export-csv" disabled>Export CSV</button>
+    </div>
+  </div>
+  <p class="analytics-note">Read-only retained history. Regenerate explicitly with <code>factory/bin/metrics</code>; reloading never regenerates a snapshot or changes jobs.</p>
+  <div id="analytics-warning" aria-live="polite"></div>
+  <div class="analytics-content" id="analytics-content"></div>
+</section>
 <footer>
   <span>/factory run</span>
   <span>/factory run &lt;n&gt;</span>
@@ -314,6 +378,7 @@
   </aside>
 </div>
 
+<script src="analytics.js"></script>
 <script>
 const POLL_MS = 2000
 const COLUMNS = [
@@ -877,6 +942,7 @@ function markdown(src) {
   return html
 }
 
+initAnalytics()
 poll()
 setInterval(poll, POLL_MS)
 </script>

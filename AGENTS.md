@@ -166,6 +166,40 @@ tool calls, the latest gate output or result, and a UTC heartbeat. File activity
 is transcript inference, not proof of an in-flight write. Test output refers only
 to the factory gate's `checks.sh`, never a builder's ad hoc test commands.
 
+### Metrics and Analytics
+
+Generate the gitignored local snapshot with `factory/bin/metrics`. Defaults resolve
+to the executable's own `factory/jobs/` and `factory/metrics.json` from any current
+directory. Use `--jobs-dir`, `--output`, and deterministic `--now
+2026-01-01T00:00:00Z` for fixtures. The standard-library command is read-only
+except for its atomic output replacement: no network, job writes, locks, or cost
+synchronization. Never commit real retained job history.
+
+Serve the static dashboard and open `factory/dashboard.html#analytics`. Reload
+re-fetches `factory/metrics.json` with `cache: 'no-store'` but never regenerates
+it. Regenerate every registered checkout separately. Checkout registrations use
+`<path>/factory/metrics.json`; direct jobs-directory registrations try parent
+`../metrics.json`. Missing/invalid/stale snapshots show warnings without hiding
+healthy jobs. Multi-source rates and means are recomputed after summing raw
+counts and totals, not averaged across repositories.
+
+Outcome trends use valid terminal `ended` ISO weeks; cost, intervention, and
+round trends use valid `started` cohorts. Cost is API-equivalent cumulative USD,
+partial for active/waiting jobs, not spend within a week or infrastructure
+spend. Intervention is observed evidence through generation, not eventual
+lifetime probability. Rounds are current/final recorded values, not completed
+reviews. Missing fields have independent exclusions, undefined rates/means are
+null, and no historical buckets or stage/model history are invented.
+
+JSON and CSV controls export the exact loaded combined data locally. Stable CSV
+header: `source,section,period,group,metric,value`; undefined values are empty
+cells. Test with:
+
+```bash
+python3 -m unittest factory.tests.test_metrics factory.tests.test_metrics_dashboard -v
+python3 -m unittest discover -s factory/tests -v
+```
+
 ### Commands
 
 ```
