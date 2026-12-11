@@ -2,6 +2,8 @@
 
 const ANALYTICS_COMPLEXITIES = ['low', 'medium', 'high', 'unknown']
 const ANALYTICS_STALE_MS = 24 * 60 * 60 * 1000
+const ANALYTICS_UNIT_BASIS = 'Cost per merged PR divides whole-pipeline API-equivalent cumulative job cost (all retained jobs, including rejected and partial active or waiting costs) by merged jobs; agent-hours are wall-clock from started to ended including waiting time, not summed session time, and the agent-hours mean covers only merged jobs with both valid timestamps.'
+const ANALYTICS_SCORING_BASIS = "Per-rubric pass rates over jobs carrying that rubric's score; unscored jobs are excluded."
 let analyticsState = null
 
 function analyticsEsc(value) {
@@ -60,12 +62,62 @@ function analyticsFinalizeRounds(raw) {
   for (const key of Object.keys(raw.distribution).sort((a, b) => Number(a) - Number(b))) {
     distribution[key] = raw.distribution[key]
   }
+  const eligible = Object.values(distribution).reduce((sum, count) => sum + count, 0)
+  const weighted = Object.entries(distribution).reduce((sum, [round, count]) => sum + Number(round) * count, 0)
   return {
-    eligible_jobs: Object.values(distribution).reduce((sum, count) => sum + count, 0),
+    eligible_jobs: eligible,
     unknown_rounds: raw.unknown_rounds,
+    mean_round: eligible ? weighted / eligible : null,
     distribution,
     basis: 'Current or final recorded round, not completed reviews or rounds to success.',
   }
+}
+
+function analyticsEmptyUnitRaw() {
+  return { merged_jobs: 0, cost_usd: 0, cost_eligible_jobs: 0, timed_merged_jobs: 0, agent_hours: 0 }
+}
+
+function analyticsAddUnit(raw, section) {
+  raw.merged_jobs += section.merged_jobs
+  raw.cost_usd += section.total_cost_usd
+  raw.cost_eligible_jobs += section.cost_eligible_jobs
+  raw.timed_merged_jobs += section.timed_merged_jobs
+  raw.agent_hours += section.agent_hours
+}
+
+function analyticsFinalizeUnit(raw) {
+  const costPerMerged = raw.merged_jobs && raw.cost_eligible_jobs ? raw.cost_usd / raw.merged_jobs : null
+  const prsPer1k = raw.merged_jobs && raw.cost_usd > 0 ? 1000 * raw.merged_jobs / raw.cost_usd : null
+  const hoursPerMerged = raw.timed_merged_jobs ? raw.agent_hours / raw.timed_merged_jobs : null
+  return {
+    merged_jobs: raw.merged_jobs,
+    total_cost_usd: raw.cost_usd,
+    cost_eligible_jobs: raw.cost_eligible_jobs,
+    cost_per_merged_pr: costPerMerged,
+    prs_per_1k_usd: prsPer1k,
+    timed_merged_jobs: raw.timed_merged_jobs,
+    agent_hours: raw.agent_hours,
+    agent_hours_per_merged_pr: hoursPerMerged,
+    basis: ANALYTICS_UNIT_BASIS,
+  }
+}
+
+function analyticsAddScoring(raw, section) {
+  raw.scored_jobs += section.scored_jobs
+  for (const [name, rubric] of Object.entries(section.rubrics || {})) {
+    const target = raw.rubrics[name] || (raw.rubrics[name] = { passed: 0, scored: 0 })
+    target.passed += rubric.passed
+    target.scored += rubric.scored
+  }
+}
+
+function analyticsFinalizeScoring(raw) {
+  const rubrics = {}
+  for (const name of Object.keys(raw.rubrics).sort()) {
+    const rubric = raw.rubrics[name]
+    rubrics[name] = { passed: rubric.passed, scored: rubric.scored, rate: analyticsRate(rubric.passed, rubric.scored) }
+  }
+  return { scored_jobs: raw.scored_jobs, rubrics, basis: ANALYTICS_SCORING_BASIS }
 }
 
 function analyticsIsoWeek(value) {
@@ -137,10 +189,35 @@ function analyticsValidateSnapshot(snapshot) {
     analyticsRequire(typeof record.period === 'string' && validIntervention(record), 'intervention period values')
   }
   const validRounds = (record) => record && record.distribution && typeof record.distribution === 'object' &&
-    analyticsFinite(record.unknown_rounds) && Object.values(record.distribution).every(analyticsFinite)
+    analyticsFinite(record.unknown_rounds) && Object.values(record.distribution).every(analyticsFinite) &&
+    (record.mean_round === undefined || record.mean_round === null || analyticsFinite(record.mean_round))
   analyticsRequire(validRounds(snapshot.rounds?.all_time) && Array.isArray(snapshot.rounds?.by_week), 'rounds')
   for (const record of snapshot.rounds.by_week) {
     analyticsRequire(typeof record.period === 'string' && validRounds(record), 'round period values')
+  }
+  if (snapshot.unit_economics !== undefined) {
+    const validUnit = (record) => record &&
+      ['merged_jobs', 'total_cost_usd', 'cost_eligible_jobs', 'timed_merged_jobs', 'agent_hours'].every((key) => analyticsFinite(record[key])) &&
+      ['cost_per_merged_pr', 'prs_per_1k_usd', 'agent_hours_per_merged_pr'].every((key) =>
+        record[key] === null || analyticsFinite(record[key]))
+    analyticsRequire(validUnit(snapshot.unit_economics.all_time) && Array.isArray(snapshot.unit_economics.by_week), 'unit_economics')
+    for (const record of snapshot.unit_economics.by_week) {
+      analyticsRequire(typeof record.period === 'string' && validUnit(record), 'unit economics period values')
+    }
+  }
+  if (snapshot.scoring !== undefined) {
+    const validScoring = (record) => record && analyticsFinite(record.scored_jobs) && record.rubrics &&
+      typeof record.rubrics === 'object' && Object.values(record.rubrics).every((rubric) => rubric &&
+        analyticsFinite(rubric.passed) && analyticsFinite(rubric.scored) && rubric.rate &&
+        analyticsFinite(rubric.rate.numerator) && analyticsFinite(rubric.rate.denominator) &&
+        (rubric.rate.value === null || analyticsFinite(rubric.rate.value)))
+    analyticsRequire(validScoring(snapshot.scoring.all_time) && Array.isArray(snapshot.scoring.by_week), 'scoring')
+    for (const record of snapshot.scoring.by_week) {
+      analyticsRequire(typeof record.period === 'string' && validScoring(record), 'scoring period values')
+    }
+  }
+  if (snapshot.coverage.scoring !== undefined) {
+    analyticsRequire(Object.values(snapshot.coverage.scoring).every(analyticsFinite), 'coverage.scoring')
   }
   return snapshot
 }
@@ -194,6 +271,7 @@ function analyticsCombine(entries, now = Date.now()) {
     cost: { eligible: 0, excluded: 0 },
     intervention: { eligible: 0, excluded: 0 },
     round: { eligible: 0, excluded: 0, unknown: 0 },
+    scoring: { eligible: 0, excluded: 0 },
   }
   const warnings = entries.filter((entry) => entry.error).map((entry) => ({
     source: entry.name,
@@ -209,11 +287,15 @@ function analyticsCombine(entries, now = Date.now()) {
   const costWeeks = new Map()
   const interventionWeeks = new Map()
   const roundWeeks = new Map()
+  const unitWeeks = new Map()
+  const scoringWeeks = new Map()
   const throughput = { started: 0, completed: 0 }
   const allOutcomes = { merged: 0, rejected: 0 }
   const allCost = analyticsEmptyCostRaw()
   const allIntervention = { interventions: 0, retained_jobs: 0 }
   const allRounds = { distribution: {}, unknown_rounds: 0 }
+  const allUnit = analyticsEmptyUnitRaw()
+  const allScoring = { scored_jobs: 0, rubrics: {} }
 
   for (const entry of valid) {
     const snapshot = entry.snapshot
@@ -228,7 +310,7 @@ function analyticsCombine(entries, now = Date.now()) {
     for (const warning of snapshot.warnings) warnings.push({ ...warning, source: entry.name })
     for (const key of ['discovered_jobs', 'readable_jobs', 'skipped_jobs']) source[key] += snapshot.source[key]
     for (const key of Object.keys(coverage)) {
-      for (const field of Object.keys(coverage[key])) coverage[key][field] += snapshot.coverage[key][field]
+      for (const field of Object.keys(coverage[key])) coverage[key][field] += snapshot.coverage[key]?.[field] || 0
     }
 
     throughput.started += snapshot.throughput.all_time.started
@@ -271,6 +353,21 @@ function analyticsCombine(entries, now = Date.now()) {
       const target = analyticsMapPeriod(roundWeeks, record, () => ({ distribution: {}, unknown_rounds: 0 }))
       analyticsAddRounds(target, record)
     }
+
+    if (snapshot.unit_economics) {
+      analyticsAddUnit(allUnit, snapshot.unit_economics.all_time)
+      for (const record of snapshot.unit_economics.by_week) {
+        const target = analyticsMapPeriod(unitWeeks, record, analyticsEmptyUnitRaw)
+        analyticsAddUnit(target, record)
+      }
+    }
+    if (snapshot.scoring) {
+      analyticsAddScoring(allScoring, snapshot.scoring.all_time)
+      for (const record of snapshot.scoring.by_week) {
+        const target = analyticsMapPeriod(scoringWeeks, record, () => ({ scored_jobs: 0, rubrics: {} }))
+        analyticsAddScoring(target, record)
+      }
+    }
   }
 
   const sorted = (map, finalize = (value) => value) => [...map.values()]
@@ -305,6 +402,14 @@ function analyticsCombine(entries, now = Date.now()) {
     rounds: {
       all_time: analyticsFinalizeRounds(allRounds),
       by_week: sorted(roundWeeks, analyticsFinalizeRounds),
+    },
+    unit_economics: {
+      all_time: analyticsFinalizeUnit(allUnit),
+      by_week: sorted(unitWeeks, analyticsFinalizeUnit),
+    },
+    scoring: {
+      all_time: analyticsFinalizeScoring(allScoring),
+      by_week: sorted(scoringWeeks, analyticsFinalizeScoring),
     },
     current_week: null,
   }
@@ -365,6 +470,10 @@ function analyticsMoney(value) {
   return value === null || value === undefined ? '—' : `$${Number(value).toFixed(2)}`
 }
 
+function analyticsNullableNumber(value, digits) {
+  return value === null || value === undefined ? '—' : Number(value).toFixed(digits)
+}
+
 function analyticsRateText(rate) {
   const percentage = rate.value === null ? '—' : `${(rate.value * 100).toFixed(1)}%`
   return `${percentage} (${rate.numerator}/${rate.denominator})`
@@ -417,12 +526,56 @@ function analyticsRoundRows(records, includePeriod = false) {
     if (record.unknown_rounds || !rows.length) rows.push([
       ...(includePeriod ? [analyticsEsc(record.period)] : []), 'unknown', analyticsEsc(record.unknown_rounds),
     ])
+    rows.push([
+      ...(includePeriod ? [analyticsEsc(record.period)] : []), 'mean recorded round',
+      analyticsEsc(analyticsNullableNumber(record.mean_round, 2)),
+    ])
     return rows
   })
 }
 
 function analyticsRoundsTable(caption, record) {
   return analyticsTable(caption, ['Recorded round', 'Jobs'], analyticsRoundRows([record]))
+}
+
+function analyticsUnitRows(records, includePeriod = false) {
+  return records.map((record) => [
+    ...(includePeriod ? [analyticsEsc(record.period)] : []),
+    analyticsEsc(record.merged_jobs),
+    analyticsEsc(analyticsMoney(record.total_cost_usd)),
+    analyticsEsc(record.cost_eligible_jobs),
+    analyticsEsc(analyticsMoney(record.cost_per_merged_pr)),
+    analyticsEsc(analyticsNullableNumber(record.prs_per_1k_usd, 1)),
+    analyticsEsc(record.timed_merged_jobs),
+    analyticsEsc(analyticsNullableNumber(record.agent_hours, 1)),
+    analyticsEsc(analyticsNullableNumber(record.agent_hours_per_merged_pr, 1)),
+  ])
+}
+
+function analyticsUnitTable(caption, record) {
+  return analyticsTable(caption, ['Metric', 'Value'], [
+    ['Merged jobs', analyticsEsc(record.merged_jobs)],
+    ['Total API-equivalent USD (whole pipeline)', analyticsEsc(analyticsMoney(record.total_cost_usd))],
+    ['Cost-eligible jobs', analyticsEsc(record.cost_eligible_jobs)],
+    ['Cost per merged PR', analyticsEsc(analyticsMoney(record.cost_per_merged_pr))],
+    ['PRs per $1K USD', analyticsEsc(analyticsNullableNumber(record.prs_per_1k_usd, 1))],
+    ['Timed merged jobs', analyticsEsc(record.timed_merged_jobs)],
+    ['Agent-hours (wall-clock)', analyticsEsc(analyticsNullableNumber(record.agent_hours, 1))],
+    ['Agent-hours per merged PR', analyticsEsc(analyticsNullableNumber(record.agent_hours_per_merged_pr, 1))],
+  ])
+}
+
+function analyticsScoringRows(records, includePeriod = false) {
+  return records.flatMap((record) => Object.keys(record.rubrics || {}).sort().map((name) => {
+    const rubric = record.rubrics[name]
+    return [...(includePeriod ? [analyticsEsc(record.period)] : []), analyticsEsc(name),
+      analyticsEsc(rubric.passed), analyticsEsc(rubric.scored), analyticsEsc(analyticsRateText(rubric.rate))]
+  }))
+}
+
+function analyticsScoringTable(caption, record) {
+  return analyticsTable(caption, ['Rubric', 'Passed', 'Scored', 'Rate (numerator / denominator)'],
+    analyticsScoringRows([record]))
 }
 
 function analyticsCoverageTable(coverage) {
@@ -462,7 +615,7 @@ function analyticsRender(data) {
   ].map(([label, value]) => `<div class="analytics-kpi"><span>${analyticsEsc(label)}</span><strong>${analyticsEsc(value)}</strong></div>`).join('')
 
   return `${sources}
-    <p class="analytics-note">Outcome trends use valid terminal <code>ended</code> weeks. Cost, intervention, and round trends use valid <code>started</code>-week cohorts. Active and waiting costs are cumulative and partial; intervention is observed through generation, not a prediction.</p>
+    <p class="analytics-note">Outcome trends use valid terminal <code>ended</code> weeks. Cost, intervention, round, unit-economics, and scoring trends use valid <code>started</code>-week cohorts. Cost per merged PR divides whole-pipeline API-equivalent cost — including rejected and partial active or waiting jobs — by merged jobs; agent-hours are wall-clock from <code>started</code> to <code>ended</code> including waiting time, not summed session time. Scorer pass rates cover only jobs carrying that rubric's score; unscored jobs are excluded. Active and waiting costs are cumulative and partial; intervention is observed through generation, not a prediction.</p>
     <section class="analytics-block" aria-labelledby="week-summary-title">
       <h3 id="week-summary-title">Current ISO week · ${analyticsEsc(week.period)}</h3>
       <p class="analytics-note">${analyticsEsc(week.week_start)} Monday through ${analyticsEsc(week.week_end)} Sunday, based on the latest loaded generation timestamp.</p>
@@ -482,6 +635,8 @@ function analyticsRender(data) {
       </div>
       ${analyticsCostTable('All-time cumulative cost by complexity', data.cost_by_complexity.all_time)}
       ${analyticsRoundsTable('All-time recorded round distribution', data.rounds.all_time)}
+      ${analyticsUnitTable('All-time unit economics per merged PR', data.unit_economics.all_time)}
+      ${data.scoring.all_time.scored_jobs > 0 ? analyticsScoringTable('All-time scorer pass rates by rubric', data.scoring.all_time) : ''}
       ${analyticsCoverageTable(data.coverage)}
     </section>
     <section class="analytics-block" aria-labelledby="trends-title">
@@ -492,6 +647,8 @@ function analyticsRender(data) {
       ${analyticsTable('Weekly started cohorts: cumulative cost', ['Started ISO week', 'Complexity', 'Eligible jobs', 'Partial jobs', 'Total USD', 'Mean USD'], analyticsCostRows(weeklyCosts, true))}
       ${analyticsTable('Weekly started cohorts: observed intervention', ['Started ISO week', 'Interventions', 'Retained jobs', 'Rate (n/d)'], interventionRows)}
       ${analyticsTable('Weekly started cohorts: recorded rounds', ['Started ISO week', 'Recorded round', 'Jobs'], analyticsRoundRows(data.rounds.by_week, true))}
+      ${analyticsTable('Weekly started cohorts: unit economics per merged PR', ['Started ISO week', 'Merged jobs', 'Total USD', 'Cost-eligible jobs', 'Cost per merged PR', 'PRs per $1K', 'Timed merged jobs', 'Agent-hours', 'Agent-hours / merged PR'], analyticsUnitRows(data.unit_economics.by_week, true))}
+      ${data.scoring.all_time.scored_jobs > 0 ? analyticsTable('Weekly started cohorts: scorer pass rates', ['Started ISO week', 'Rubric', 'Passed', 'Scored', 'Rate (n/d)'], analyticsScoringRows(data.scoring.by_week, true)) : ''}
     </section>`
 }
 
@@ -575,6 +732,16 @@ function analyticsCsvRows(data) {
     for (const name of ANALYTICS_COMPLEXITIES) flatten('cost_by_complexity_by_week', record.period, name, record.groups[name])
   }
   addSection('intervention', data.intervention)
+  if (data.unit_economics) addSection('unit_economics', data.unit_economics)
+  if (data.scoring) {
+    const addScoringSection = (section, period, record) => {
+      const { rubrics, ...scalars } = record
+      flatten(section, period, 'combined', scalars)
+      for (const name of Object.keys(rubrics || {}).sort()) flatten(section, period, `rubric:${name}`, rubrics[name])
+    }
+    addScoringSection('scoring_all_time', 'all_time', data.scoring.all_time)
+    for (const record of data.scoring.by_week) addScoringSection('scoring_by_week', record.period, record)
+  }
   flatten('rounds_all_time', 'all_time', 'combined', data.rounds.all_time)
   for (const [round, count] of Object.entries(data.rounds.all_time.distribution)) add('rounds_all_time', 'all_time', `round:${round}`, 'count', count)
   for (const record of data.rounds.by_week) {
