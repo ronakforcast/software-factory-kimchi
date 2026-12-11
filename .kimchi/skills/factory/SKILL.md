@@ -23,6 +23,7 @@ tell the user; never work around it.
 ```
 intake (auto)      → ACCEPT (scope possibly changed) | NEEDS-INFO | REJECT, posted as an issue comment
 route (script)     → reviewers/models via config.json + models.json; optional strict size/execution classifier
+                     (post-build, `route paths` applies optional path_reviewers glob rules)
 worktree           → factory/<job-id> from origin/<base>
 spec-writer (auto) → spec.md
 builder (auto)     → ordinary Agent, or high-complexity Ferment one-shot
@@ -63,6 +64,7 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/bin/ferment                     argv-safe high-complexity build launcher
 <repo>/factory/bin/gate                        runs checks.sh in a worktree → round-N/checks.md
 <repo>/factory/bin/route                       reviewers and optional execution decision
+<repo>/factory/bin/reviewer_routing.py          path_reviewers globs, selection and routing reasons
 <repo>/factory/jobs/<job-id>/job.json          state, cost_usd and tokens_total; the dashboard reads it
 <repo>/factory/jobs/<job-id>/sessions/         controlled Kimchi JSONL transcripts for every agent
 <repo>/factory/jobs/<job-id>/issue.md          the issue, quoted as data
@@ -214,6 +216,18 @@ using the full Kimchi model identifier (e.g. `kimchi-dev/glm-5.3-flash`). Keep
 using that saved map for retries and replacement reviewer launches. The route
 flow selects reviewers and their baseline models from `config.json`, then
 applies any full-reviewer-name overrides from `models.json`.
+
+When `config.json` has a top-level `path_reviewers` map of case-sensitive
+globs to reviewer lists (an operator decision; a job never edits the protected
+`factory/config.json`), the post-build `factory/bin/route paths` reroute
+replaces the risk reviewers for matching paths in the committed PR diff
+(`origin/<base>...HEAD`), keeps the risk reviewers for unmatched paths, unions
+every rule matching a path, and always re-adds the intake surface reviewers.
+All selected reviewers still review the whole PR. Baselines and `models.json`
+overrides keep their usual precedence for every selected reviewer. The saved
+`job.json` `agents.routing` audit holds this round's changed paths, matched
+patterns and human-readable reasons — read it when a reviewer selection needs
+explaining, and treat it as current only for the round and commit it names.
 
 Each agent replies with one line; you are notified when it finishes, and you 
 advance that job then. While agents run, don't poll and don't wait: end your 
@@ -402,7 +416,12 @@ procedure with stage `gate`; exit 0 and 1 are verdicts, not execution errors.
 It prints `GATE: PASS` or `GATE: FAIL` and writes/flushes `checks.log`
 incrementally for the watcher's gate-only test output.
 
-- PASS: `factory/bin/job advance <id> review` and go to **review**.
+- PASS: `factory/bin/route paths <id>` first — it refreshes the saved reviewer
+  map and `agents.routing` from this round's committed PR diff, and runs
+  harmlessly when no `path_reviewers` rules are configured — then
+  `factory/bin/job advance <id> review` and go to **review**. If `advance`
+  refuses because the routing is stale for this round or HEAD, rerun
+  `route paths`; that refusal is deterministic, never a retry.
 - FAIL: `factory/bin/job advance <id> build`. If it refuses because this was the
   last round, `factory/bin/job advance <id> needs-human` instead. Otherwise
   resume the builder for the next round with

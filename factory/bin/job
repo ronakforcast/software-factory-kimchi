@@ -17,7 +17,8 @@ Usage:
   job merge <job>                APPROVE → sync with the base branch, gate, merge the PR
   job feedback <job>             needs-human → build, with your feedback (stdin) as feedback-<k>.md
   job reject <job>               needs-info or needs-human → rejected, with your reason (stdin) as rejection.md
-  job agents <job> <json>        record the routed agent set (called by factory/bin/route)
+  job agents <job> <json>        record the routed agent set (called by factory/bin/route;
+                                 gate-stage reroutes also carry the routing audit)
   job execution <job> <json>     record the execution decision (called by factory/bin/route)
   job sync <job>                 refresh progress, reviews, gate and cost; publish the board
   job watch <job>                sync immediately and every 30 seconds while the job is active
@@ -50,6 +51,7 @@ BUDGET = FACTORY / "budget.json"
 TELEPORT_CONFIG = FACTORY / "teleport.json"
 sys.path.insert(0, str(BIN))
 import workspace  # noqa: E402
+import reviewer_routing  # noqa: E402
 
 LABELS = CONFIG["labels"]
 BASE = CONFIG["base_branch"]
@@ -1328,6 +1330,26 @@ def next_round(job):
     job["long_build"] = False
 
 
+def require_fresh_routing(job, head):
+    """With path_reviewers configured, gate→review needs this round's routing.
+
+    The intake route stays the initial selection; `factory/bin/route paths`
+    reroutes from the committed PR diff after every ready build. Reviewer
+    retries and resumes inside a started review round keep the saved map, so
+    only a new round or a new HEAD can require another run.
+    """
+    try:
+        rules = reviewer_routing.path_rules(CONFIG)
+    except ValueError as e:
+        raise Refused(f"{job['id']}: path_reviewers configuration is invalid: {e}") from e
+    if not rules:
+        return
+    routing = (job.get("agents") or {}).get("routing") or {}
+    require(routing.get("round") == job["round"] and routing.get("commit") == head,
+            f"{job['id']}: path routing is stale for round {job['round']}; "
+            f"run factory/bin/route paths {job['id']} for this round's HEAD")
+
+
 def advance(job, stage, execution_exhaustion=False, budget_stop=False, teleport_failure=False):
     old = job["stage"]
     exhausted = execution_exhaustion and stage == "needs-human" and old in RETRY_STAGES
@@ -1423,10 +1445,12 @@ def advance(job, stage, execution_exhaustion=False, budget_stop=False, teleport_
         checks = round_dir(job) / "checks.md"
         require(checks.exists(), f"run the gate first: factory/bin/gate {job['id']}")
         h = header(checks)
-        require(h.get("COMMIT") == git(job, "rev-parse", "HEAD").stdout.strip(),
+        head = git(job, "rev-parse", "HEAD").stdout.strip()
+        require(h.get("COMMIT") == head,
                 "checks.md was written for another commit; run the gate again")
         if stage == "review":
             require(h.get("GATE") == "PASS", "the gate didn't pass")
+            require_fresh_routing(job, head)
             job["reviews"] = {r: "pending" for r in reviewers(job)}
         else:
             require(h.get("GATE") == "FAIL", "the gate passed")
@@ -1901,11 +1925,86 @@ def cmd_reject(job, text):
     print(f"{job['id']}: rejected")
 
 
+def validate_reviewer_map(job, reviewers):
+    """Only known reviewers with complete model IDs can become spawn targets."""
+    require(isinstance(reviewers, dict) and reviewers,
+            "agents.reviewers must be a non-empty map of reviewer name to model")
+    for name, model in reviewers.items():
+        require(name in reviewer_routing.REVIEWERS,
+                f"unknown reviewer {name!r}; use one of "
+                f"{', '.join(sorted(reviewer_routing.REVIEWERS))}")
+        require(isinstance(model, str) and bool(model.strip()),
+                f"reviewer {name!r} needs a complete model identifier")
+
+
+def validate_routing(job, payload):
+    """The gate-stage routing audit must describe this round's current HEAD."""
+    routing = payload["routing"]
+    require(isinstance(routing, dict) and set(routing) == {
+        "round", "commit", "changed_paths", "paths", "surface_reviewers",
+        "final_reviewers", "reasons"},
+        "agents.routing must contain exactly round, commit, changed_paths, paths, "
+        "surface_reviewers, final_reviewers and reasons")
+    head = git(job, "rev-parse", "HEAD").stdout.strip()
+    require(routing["commit"] == head,
+            f"routing was computed for {str(routing['commit'])[:7]}, not the current HEAD {head[:7]}")
+    require(routing["round"] == job["round"],
+            f"routing was computed for round {routing['round']}, not the current round {job['round']}")
+    require(isinstance(routing["changed_paths"], list)
+            and all(isinstance(path, str) and path and "\n" not in path
+                    for path in routing["changed_paths"]),
+            "routing.changed_paths must be a list of repository-relative paths")
+    require(isinstance(routing["paths"], dict)
+            and sorted(routing["paths"]) == sorted(routing["changed_paths"]),
+            "routing.paths must decide exactly the changed paths")
+    for path, detail in routing["paths"].items():
+        require(isinstance(detail, dict) and set(detail) == {
+            "matched_patterns", "risk_reviewers", "selected_reviewers"},
+            f"routing.paths[{path!r}] must contain matched_patterns, risk_reviewers "
+            "and selected_reviewers")
+        for field in ("matched_patterns", "risk_reviewers", "selected_reviewers"):
+            require(isinstance(detail[field], list)
+                    and all(isinstance(name, str) and name for name in detail[field]),
+                    f"routing.paths[{path!r}].{field} must be a list of names")
+    require(isinstance(routing["surface_reviewers"], dict)
+            and all(isinstance(names, list)
+                    and all(isinstance(name, str) for name in names)
+                    for names in routing["surface_reviewers"].values()),
+            "routing.surface_reviewers must map surfaces to reviewer lists")
+    require(routing["final_reviewers"] == sorted(payload["reviewers"]),
+            "routing.final_reviewers must match the saved reviewer names")
+    require(isinstance(routing["reasons"], list) and routing["reasons"]
+            and all(isinstance(reason, str) and reason.strip()
+                    for reason in routing["reasons"]),
+            "routing.reasons must be non-empty human-readable strings")
+
+
 def cmd_agents(job, spec):
-    if job["stage"] != "intake" or (job["intake"] or {}).get("decision") != "ACCEPT":
-        die(f"{job['id']}: route only an intake job that intake ACCEPTed")
-    job["agents"] = json.loads(spec)
-    save(job)
+    if job["stage"] == "intake" and (job["intake"] or {}).get("decision") == "ACCEPT":
+        try:
+            payload = json.loads(spec)
+        except ValueError as e:
+            raise Refused(f"invalid agents JSON: {e}") from e
+        require(isinstance(payload, dict) and set(payload) == {"reviewers"},
+                "the intake agents payload must contain exactly the reviewers map")
+        validate_reviewer_map(job, payload["reviewers"])
+        job["agents"] = payload
+        save(job)
+        return
+    if job["stage"] == "gate":
+        try:
+            payload = json.loads(spec)
+        except ValueError as e:
+            raise Refused(f"invalid agents JSON: {e}") from e
+        require(isinstance(payload, dict) and set(payload) == {"reviewers", "routing"},
+                "the gate-stage agents payload must contain exactly reviewers and routing")
+        validate_reviewer_map(job, payload["reviewers"])
+        validate_routing(job, payload)
+        job["agents"] = payload
+        save(job)
+        return
+    die(f"{job['id']}: route only an intake job that intake ACCEPTed, "
+        "or refresh the reviewers of one in gate")
 
 
 def cmd_execution(job, spec):

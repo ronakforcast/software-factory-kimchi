@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Resolve models and reviewers, and optionally record an execution decision.
 
-Usage: route <job-id> | route model <agent>
+Usage: route <job-id> | route model <agent> | route paths <job-id>
 
 Pipeline models come from models.json. Reviewer selection and baseline models
 come from config.json's `routing` and `surface_reviewers` tables, with optional
-models.json overrides, and are recorded in job.json with `job agents`.
-Opt-in execution classification also goes through `job execution`; every
-decision uses local execution in this slice.
+models.json overrides, and are recorded in job.json with `job agents`. The
+pre-worktree `route <job-id>` keeps the risk/surface selection; after a ready
+build, `route paths <job-id>` reroutes reviewers from the committed PR diff and
+optional config.json `path_reviewers` glob rules. Opt-in execution
+classification also goes through `job execution`; every decision uses local
+execution in this slice.
 """
 
 import json
@@ -20,6 +23,9 @@ REPO = Path(__file__).resolve().parents[2]
 FACTORY = REPO / "factory"
 CONFIG = json.loads((FACTORY / "config.json").read_text())
 MODELS = json.loads((FACTORY / "models.json").read_text())
+sys.path.insert(0, str(FACTORY / "bin"))
+import reviewer_routing  # noqa: E402
+
 PIPELINE_AGENTS = ("intake", "spec-writer", "builder", "approver")
 EXECUTION_CONFIG = FACTORY / "execution-routing.json"
 CLASSIFIER_TIMEOUT = 120
@@ -41,22 +47,7 @@ def pipeline_model(agent, policy=None):
 def reviewer_models(intake, config=None, policy=None):
     config = CONFIG if config is None else config
     policy = MODELS if policy is None else policy
-    risk = config["routing"].get(intake["risk"])
-    if risk is None:
-        raise ValueError(
-            f"risk {intake['risk']!r} isn't in config.json routing ({', '.join(config['routing'])})")
-    reviewers = dict(risk)
-    for surface in intake["surfaces"]:
-        extra = config["surface_reviewers"].get(surface)
-        if extra is None:
-            raise ValueError(
-                f"surface {surface!r} isn't in config.json surface_reviewers ({', '.join(config['surface_reviewers'])})")
-        reviewers.update(extra)
-    for name in reviewers:
-        agent = f"reviewer-{name}"
-        if agent in policy["overrides"]:
-            reviewers[name] = policy["overrides"][agent]
-    return reviewers
+    return reviewer_routing.reviewer_models(intake, config, policy)
 
 
 def bounded_reason(prefix, detail=""):
@@ -231,6 +222,52 @@ def route_execution(job, job_bin, runner=None):
                                 "classifier input failed: ", str(e))
 
 
+def run_git(worktree, *args, check=True):
+    """Run git in a worktree; routing failures die before any state write."""
+    res = subprocess.run(["git", *args], cwd=worktree, capture_output=True,
+                         text=True, check=False)
+    if check and res.returncode != 0:
+        raise ValueError(f"`git {' '.join(args)}` failed: {(res.stderr or res.stdout).strip()}")
+    return res.stdout
+
+
+def changed_paths(job):
+    """Repository-relative POSIX paths in the complete committed PR diff.
+
+    The merge-base diff `origin/<base>...HEAD` covers every commit of the
+    round's build, not just the latest one; untracked and uncommitted files
+    never appear. Fetching the base only updates the remote-tracking
+    reference, never the builder's commits.
+    """
+    base = CONFIG["base_branch"]
+    run_git(job["worktree"], "fetch", "origin", base, check=False)
+    paths = run_git(job["worktree"], "diff", "--name-only", f"origin/{base}...HEAD")
+    return [path for path in (line.strip() for line in paths.splitlines()) if path]
+
+
+def route_paths(job_id):
+    """Reroute a gated job's reviewers from its committed PR diff."""
+    job_bin = str(FACTORY / "bin" / "job")
+    res = subprocess.run([job_bin, "sync", job_id], capture_output=True, text=True)
+    if res.returncode != 0:
+        die(res.stderr.strip())
+    job = json.loads((FACTORY / "jobs" / job_id / "job.json").read_text())
+    if job["stage"] != "gate":
+        die(f"{job_id}: path routing needs a ready build in gate, not {job['stage']}")
+    head = run_git(job["worktree"], "rev-parse", "HEAD").strip()
+    try:
+        agents = reviewer_routing.path_agents(
+            job["intake"], CONFIG, MODELS, changed_paths(job), job["round"], head)
+    except ValueError as error:
+        die(str(error))
+    res = subprocess.run([job_bin, "agents", job_id, json.dumps(agents)],
+                         capture_output=True, text=True)
+    if res.returncode != 0:
+        die((res.stderr or res.stdout).strip())
+    print(f"{job_id}: round {job['round']} {head[:7]} reviewers "
+          + ", ".join(f"{k} {v}" for k, v in agents["reviewers"].items()))
+
+
 def main(argv, runner=None):
     if len(argv) == 2 and argv[0] == "model":
         try:
@@ -238,8 +275,11 @@ def main(argv, runner=None):
         except ValueError as error:
             die(str(error))
         return
+    if len(argv) == 2 and argv[0] == "paths":
+        route_paths(argv[1])
+        return
     if len(argv) != 1:
-        die("usage: route <job-id> | route model <agent>")
+        die("usage: route <job-id> | route model <agent> | route paths <job-id>")
     job_id = argv[0]
     job_bin = str(FACTORY / "bin" / "job")
     res = subprocess.run([job_bin, "sync", job_id], capture_output=True, text=True)
