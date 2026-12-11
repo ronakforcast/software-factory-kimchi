@@ -75,6 +75,10 @@ The gate also runs `factory/release-checks.sh` for UI jobs after the fast tier
 passes. You do not run it yourself; the gate is the only thing that judges
 the branch.
 
+`factory/bin/job readiness <id> [--json]` provides optional read-only context
+on the gate, review, protected-path, PR and CI lanes; it does not replace the
+checks or write job state.
+
 Then verify every acceptance criterion and record the evidence in build.md: the
 command you ran and its result, or what the page showed.
 

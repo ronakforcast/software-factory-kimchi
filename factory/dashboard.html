@@ -127,6 +127,22 @@
   .meta .risk-high { color: var(--human); } .meta .risk-medium { color: var(--changes); }
   .chip.gate { flex: 0 0 38px; }
   .chip.FAIL { border: 1px solid transparent; color: var(--human); background: color-mix(in srgb, var(--human) 16%, transparent); }
+  .readiness-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .readiness {
+    padding: 2px 6px; border-radius: 4px; border: 1px solid var(--faint);
+    font-family: var(--mono); font-size: 10px; font-weight: 600; white-space: nowrap;
+  }
+  .readiness.ready { border-color: transparent; color: var(--pass); background: color-mix(in srgb, var(--pass) 14%, transparent); }
+  .readiness.not-ready { border-color: transparent; color: var(--changes); background: color-mix(in srgb, var(--changes) 16%, transparent); }
+  .readiness.pending { color: var(--muted); }
+  .readiness-lanes { display: flex; flex-wrap: wrap; gap: 4px; }
+  .lane {
+    padding: 1px 4px; border: 1px solid var(--line); border-radius: 4px;
+    color: var(--muted); font-family: var(--mono); font-size: 9px; white-space: nowrap;
+  }
+  .lane-passed { border-color: transparent; color: var(--pass); background: color-mix(in srgb, var(--pass) 10%, transparent); }
+  .lane-failed { border-color: transparent; color: var(--human); background: color-mix(in srgb, var(--human) 12%, transparent); }
+  .lane-not_run { color: var(--muted); border-style: dashed; }
   .branch {
     font-family: var(--mono); font-size: 11px; color: var(--faint);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -536,6 +552,25 @@ function routingLine(job) {
   return `<div class="ferment routing"><strong>Routing</strong><span>${esc(transition)}</span>${reason}</div>`
 }
 
+function readinessBadge(job) {
+  const readiness = job.readiness
+  const current = readiness && readiness.round === job.round
+  const verdict = current && ['READY', 'NOT-READY'].includes(readiness.verdict) ? readiness.verdict : null
+  const cls = verdict === 'READY' ? 'ready' : verdict === 'NOT-READY' ? 'not-ready' : 'pending'
+  return `<span class="readiness ${cls}">${verdict ? esc(verdict) : 'not run'}</span>`
+}
+
+function readinessLanes(job) {
+  const readiness = job.readiness
+  if (!readiness || readiness.round !== job.round || !readiness.lanes) return ''
+  const labels = { gate: 'gate', reviews: 'reviews', protected_paths: 'protected_paths', pr: 'PR', ci: 'CI' }
+  const lanes = Object.entries(labels).map(([key, label]) => {
+    const status = readiness.lanes[key]?.status ?? 'not_run'
+    return `<span class="lane lane-${esc(status)}">${esc(label)}: ${esc(status)}</span>`
+  }).join('')
+  return `<div class="readiness-lanes">${lanes}</div>`
+}
+
 function card(job, rounds, runningNow = false) {
   const live = LIVE.has(job.stage)
   const human = job.stage === 'needs-human'
@@ -563,6 +598,7 @@ function card(job, rounds, runningNow = false) {
       <p class="feature">${esc(job.title)}</p>
       ${job.repoName ? `<div class="branch">${esc(job.repoName)}</div>` : ''}
       <div class="links">${links(job)}</div>
+      <div class="readiness-summary">${readinessBadge(job)}${readinessLanes(job)}</div>
       ${fermentLine(job)}
       ${routingLine(job)}
       ${runningNow ? `<div class="running-details">
