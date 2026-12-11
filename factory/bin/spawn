@@ -5,7 +5,7 @@ Usage: spawn <agent> <job-id> [--model <model>] [--cwd <path>] < prompt.txt
 
 The prompt is read from stdin and passed to `kimchi -p` as a literal argv
 entry. The agent contract in .kimchi/agents/<agent>.md, with the operator's
-factory/brain.md merged in by brain_policy, is appended as the system
+factory brain merged in by brain_policy, is appended as the system
 prompt, the job's absolute session directory is used, and the job is
 synced after the session exits. This replaces in-process subagents: every
 factory agent is its own Kimchi session.

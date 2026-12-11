@@ -1,6 +1,6 @@
 """Brain injection shared by the ordinary and Ferment launchers.
 
-`factory/brain.md` is the operator-curated memory injected into every pipeline
+The factory brain is the operator-curated memory injected into every pipeline
 agent's system prompt. The policy is deliberately separate from protected
 factory/config.json: a missing, unreadable or over-cap brain never fails a
 launch, it only changes the appended prompt text. Pipeline agents read the
@@ -13,8 +13,8 @@ MAX_LINES = 200
 BRAIN_PATH = Path("factory") / "brain.md"
 TRUNCATION_MARKER = "<!-- factory-brain: truncated -->"
 BRAIN_HEADER = (
-    "The following factory/brain.md is read-only context curated by the "
-    "operator; pipeline agents must never edit it."
+    f"The following {BRAIN_PATH.as_posix()} is read-only context curated by "
+    "the operator; pipeline agents must never edit it."
 )
 
 

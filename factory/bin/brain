@@ -9,15 +9,15 @@ Usage:
 .kimchi/skills/factory/SKILL.md (missing files are skipped). A stale
 reference is a backticked span such as `factory/bin/spwawn` whose first path
 segment exists at the repo root while the full path does not. It prints one
-file:line finding per stale reference plus a factory/brain.md line-count
+file:line finding per stale reference plus an operator-brain line-count
 line: exit 0 when fresh, 1 when findings exist, 2 on usage or IO errors.
 `check` writes nothing and never runs git or gh.
 
 `apply` rewrites each stale reference that has exactly one
 difflib.get_close_matches match (cutoff 0.8) among existing repo paths and
 reports ambiguous or unmatched ones untouched. It consults only the repo
-tree and the scanned docs, never factory/jobs/, and never edits
-factory/brain.md. `apply --open-pr` is the only mode that runs git and gh:
+tree and the scanned docs, never factory/jobs/, and never edits the
+operator brain. `apply --open-pr` is the only mode that runs git and gh:
 it creates branch factory/brain-freshness, commits only the applied doc
 fixes, pushes that new branch with -u (never a force push), and opens a
 draft PR against the configured base branch. The operator runs it locally
@@ -44,8 +44,8 @@ COMMIT_MESSAGE = "docs: refresh stale path references (factory/bin/brain)"
 PR_TITLE = "Refresh stale path references in factory docs"
 PR_BODY = (
     "Mechanical path fixes reported by `factory/bin/brain check`.\n\n"
-    "Only scanned doc files are rewritten; operator-curated"
-    " `factory/brain.md` is never modified."
+    "Only scanned doc files are rewritten; the operator-curated"
+    " factory brain is never modified."
 )
 BRAIN_REL = brain_policy.BRAIN_PATH.as_posix()
 TOKEN_RE = re.compile(r"`([^`\n]+)`")
@@ -101,7 +101,7 @@ def repo_paths(repo):
 
 
 def brain_line(repo):
-    """The factory/brain.md status line and whether it is over cap."""
+    """The operator brain's status line and whether it is over cap."""
     try:
         count = len((Path(repo) / brain_policy.BRAIN_PATH).read_text().splitlines())
     except (OSError, UnicodeError):

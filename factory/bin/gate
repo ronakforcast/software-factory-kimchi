@@ -11,9 +11,9 @@ configured (KIMCHI_API_KEY, KIMCHI_ORG_ID, KIMCHI_GITHUB_TOKEN_SECRET_ID) the
 checks run in an isolated workspace; otherwise they run locally in the job's
 worktree. It also fails when the branch modifies or deletes a file matching
 config.json `protected_paths` (fnmatch patterns, where `*` also matches `/`).
-Adding new files is fine. The same rule guards `factory/brain.md`: a branch
-may add the brain but never modify, delete or rename an existing one, so
-untrusted issue text can never change what future agents are told.
+Adding new files is fine. The same rule guards the operator's factory
+brain: a branch may add it but never modify, delete or rename an existing
+one, so untrusted issue text can never change what future agents are told.
 """
 
 import fnmatch
@@ -61,7 +61,7 @@ def protected_changes(worktree):
 
 
 def brain_changes(worktree):
-    """An existing factory/brain.md that the branch modified, deleted or renamed."""
+    """An existing operator brain file that the branch modified, deleted or renamed."""
     diff = git(worktree, "diff", "--name-status", f"origin/{CONFIG['base_branch']}...HEAD")
     hits = []
     for line in diff.splitlines():
