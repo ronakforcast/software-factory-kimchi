@@ -909,9 +909,25 @@ def sync(job):
     return job
 
 
+def apply_approval_decision(job):
+    """Move an approved-stage job to needs-human when the approver escalated.
+
+    The approver writes decision.md and exits; sync is the first code that sees
+    it. Without this, an ESCALATE decision leaves the job in `approve`, which
+    the board renders as Review even though a human must act.
+    """
+    if job["stage"] != "approve":
+        return job
+    decision = job_dir(job["id"]) / "decision.md"
+    if first_line(decision) == "ESCALATE":
+        return advance(job, "needs-human")
+    return job
+
+
 def sync_and_publish(job):
     """Persist derived local state even when either remote publication fails."""
     job = sync(job)
+    job = apply_approval_decision(job)
     sync_teleport(job)
     publish_cost(job)
     publish_progress(job)
@@ -1748,6 +1764,7 @@ def main(argv):
             print(f"{job['id']}: teleport {state}; {job['stage']}")
         elif cmd == "sync" and len(args) == 1:
             job = sync(resolve(args[0]))
+            job = apply_approval_decision(job)
             stop_over_budget(job)
             sync_teleport(job)
             publish_cost(job)
