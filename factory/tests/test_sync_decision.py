@@ -68,5 +68,32 @@ class ApprovalDecisionTest(unittest.TestCase):
         advance.assert_called_once_with(self.job, "needs-human")
 
 
+class BoardPublicationTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.temp.name)
+        self.job = {"id": "001-example", "stage": "build"}
+        self.repo_patch = mock.patch.object(job_module, "REPO", self.repo)
+        self.repo_patch.start()
+
+    def tearDown(self):
+        self.repo_patch.stop()
+        self.temp.cleanup()
+
+    def test_real_job_dir_publishes_board(self):
+        job_dir = self.repo / "factory" / "jobs" / self.job["id"]
+        job_dir.mkdir(parents=True)
+        (job_dir / "job.json").write_text("{}")
+        with mock.patch.object(job_module.subprocess, "run") as run:
+            job_module.publish_board(self.job)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0][-1], self.job["id"])
+
+    def test_missing_job_dir_is_ignored(self):
+        with mock.patch.object(job_module.subprocess, "run") as run:
+            job_module.publish_board(self.job)
+        run.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
