@@ -61,7 +61,9 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/models.json                     pipeline auto default and per-agent model overrides
 <repo>/factory/mcp.json                        default-off optional MCP launch policy
 <repo>/factory/checks.sh                       the repo's checks; the gate runs it
+<repo>/factory/gate.json                       optional local gate-slot pool capacity (default 2)
 <repo>/factory/execution-routing.json           default-off size/execution classifier and local fallback
+<repo>/factory/bin/gate_slots.py               shared local gate-slot pool policy, occupancy and flock slots
 <repo>/factory/bin/mcp_policy.py               shared MCP policy validation and literal argv
 <repo>/factory/bin/job                         the only writer of job.json
 <repo>/factory/bin/pr-body                     deterministic PR descriptions from current evidence
@@ -71,6 +73,7 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/bin/reviewer_routing.py          path_reviewers globs, selection and routing reasons
 <repo>/factory/jobs/<job-id>/job.json          state, cost_usd and tokens_total; the dashboard reads it
 <repo>/factory/jobs/<job-id>/sessions/         controlled Kimchi JSONL transcripts for every agent
+<repo>/factory/jobs/<job-id>/runtime/          spawn launch records for the watchdog (agent, PID, start)
 <repo>/factory/jobs/<job-id>/issue.md          the issue, quoted as data
 <repo>/factory/jobs/<job-id>/intake.md         intake's decision, scope, risk, surfaces
 <repo>/factory/jobs/<job-id>/investigation.md  the investigator's report, written by spawn from the session reply;
@@ -204,6 +207,77 @@ At or above `alert_at` of a configured daily or weekly limit, `job queue` and
 percentage, including when exhausted. These are status lines, not tab-separated
 queue action rows. Surface them unchanged in `/factory run` output and never
 treat them as work to start.
+
+## Local gate slots and the session watchdog
+
+Two local-only controls keep a busy factory from thrashing one machine.
+Neither touches the remote workspaces, and neither changes job admission.
+
+**Gate slots.** The optional main-checkout `factory/gate.json` caps concurrent
+local check runs (the fast tier and the release tier, including `gate
+--merge`):
+
+```json
+{ "gate_slots": 2 }
+```
+
+`gate_slots` is a positive integer and defaults to 2 when the file or the key
+is absent. Every local gate takes one advisory `fcntl.flock` slot under
+`factory/.locks/` before it runs any check, waits while the pool is full, and
+releases the slot on every outcome. Lock-file existence never signals
+occupancy — only a held lock does — and remote workspaces never touch the pool.
+A malformed policy or a slot the pool can't open fails a local gate as an
+execution error (exit 2) before checks launch; `job queue` reports the pool as
+`GATE SLOTS: unavailable (<diagnostic>)` and keeps its action rows. Change the
+capacity while no local gates are running so every invocation agrees on the
+same pool size.
+
+Local checks also get conservative parallelism defaults —
+`PYTEST_XDIST_AUTO_NUM_WORKERS`, `CARGO_BUILD_JOBS` and
+`CMAKE_BUILD_PARALLEL_LEVEL` at `min(max(cpu_count // 3, 2), 12)` — but only
+for variables the operator hasn't set, including explicitly empty ones. The
+remote runner doesn't pass the host's check environment through.
+
+**Watchdog.** Every `factory/bin/spawn` launch writes one record under
+`factory/jobs/<job-id>/runtime/` with the agent, the Kimchi child PID, the
+start time, the stage, the round and the OS process start. The records hold no
+prompts, command lines or environment values, and concurrent launches each
+get their own file.
+
+`factory/bin/job watchdog [--idle-minutes N]` is a **one-shot, read-only
+report** of suspected stalls; the default threshold is 15 minutes and only
+positive whole minutes are accepted. For a record in the job's current running
+stage and round it measures idle time from the later of the session start and
+the newest `sessions/**/*.jsonl` mtime (the start time alone when there are no
+transcripts), and reports only when the same process is still alive with
+observed CPU at or below 1%. Exited, zombie, reused or unverifiable PIDs, and
+missing or malformed records, are skipped without hiding other sessions. Each
+alert carries the job, agent, PID, idle time, observed CPU and a manual retry
+command:
+
+```bash
+factory/bin/job retry <job> build '<reason>'
+factory/bin/job retry <job> review --target code '<reason>'   # reviewer-code
+```
+
+Tell the operator to confirm the original attempt has actually stopped and
+that the job is still in that stage before they run the command. The watchdog
+never kills a process, never calls `job retry` itself, never writes job state
+and never calls GitHub.
+
+**Manual reporting, not automatic retries.** The watchdog only *reports*; it
+never acts. It is deliberately separate from the automatic execution-retry
+budgets in `factory/retries.json` described under **Handling execution
+failures**: those budgets belong to a stage whose agent actually crashed or
+failed, and they are consumed by `job retry` inside that stage. A stall is a
+different situation — the attempt may still be running, so nothing is
+retried for you and no retry budget is spent or restored. Run the watchdog
+when you want triage (`factory/bin/job watchdog`, with
+`--idle-minutes` for a stricter threshold), read its output, and only then
+decide whether to run one of the retry commands it prints. A watchdog alert
+is never an action row, never a job transition, and never a reason to retry
+blindly. Conversely, an automatic execution retry does not need a watchdog
+alert: it happens on the stage's own failure path.
 
 ## Spawning agents
 
@@ -397,6 +471,15 @@ with its remaining budget; no durable timer survives a kill during backoff.
 This also applies to `artifact_targets`: verify the existing artifact first,
 preserve it if valid, and never grant a fresh artifact recovery just because
 the previous orchestrator stopped.
+
+**Retries versus the watchdog.** The budgets above are automatic: they are
+spent by `job retry` on a stage whose attempt actually failed, and they are
+bounded by `factory/retries.json`. The session watchdog is the opposite — a
+read-only report that suggests a manual retry for a session that looks idle
+but may still be running. A watchdog alert spends no retry budget, restores
+none, and changes no stage: run the printed `job retry` command yourself only
+after confirming the original attempt has stopped and the job is still in that
+stage.
 
 ## Advancing a job
 
@@ -634,7 +717,9 @@ setup, and operational details.
    (local)` line on stderr (or `GATE SLOTS: unavailable (<diagnostic>)`):
    that is the local check-pool status, also not an action row. Gate-slot
    occupancy never changes admission — don't hold `resume` or `new` rows
-   because the local slots are busy.
+   because the local slots are busy. `factory/bin/job watchdog` is a
+   read-only report too: it suggests a manual retry for a suspected stall but
+   never runs one and never spends an execution-retry budget.
 2. Start every `resume` and `new` line, nothing else. Don't judge issues
    yourself: every new issue goes to intake, which decides whether it gets
    built. For a new issue, `factory/bin/job create <n>` prints the job id;

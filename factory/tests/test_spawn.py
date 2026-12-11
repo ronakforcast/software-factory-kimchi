@@ -373,7 +373,8 @@ class SpawnTest(unittest.TestCase):
                         started.append(self.pid)
                         if len(started) == 2:
                             both_started.set()
-                    self.assertTrue(both_started.wait(10), "both launches must run")
+                    # Not a TestCase: assert on the outer test, not in the child.
+                    both_started.wait(10)
                     return self.returncode
 
             children = iter([BlockingChild(pid=111), BlockingChild(pid=222)])
@@ -397,6 +398,7 @@ class SpawnTest(unittest.TestCase):
                 for thread in threads:
                     thread.join(timeout=10)
                 self.assertEqual(len(started), 2, "both launches must start before either exits")
+                self.assertTrue(both_started.is_set(), "both launches must run concurrently")
 
             records = sorted((job_dir / "runtime").glob("*.json"))
             self.assertEqual(len(records), 2)
