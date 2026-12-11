@@ -16,7 +16,8 @@ Usage:
   job feedback <job>             needs-human → build, with your feedback (stdin) as feedback-<k>.md
   job reject <job>               needs-info or needs-human → rejected, with your reason (stdin) as rejection.md
   job agents <job> <json>        record the routed agent set (called by factory/bin/route)
-  job sync <job>                 refresh reviews, gate and cost from the job's files
+  job sync <job>                 refresh progress, reviews, gate and cost; publish the board
+  job watch <job>                sync immediately and every 30 seconds while the job is active
   job summary [<job>...]         table of jobs: issue, stage, PR, cost, time
 
 <job> is a job id (004-dark-mode) or an issue number (12).
@@ -43,6 +44,10 @@ LABELS = CONFIG["labels"]
 BASE = CONFIG["base_branch"]
 MARKER = "<!-- factory -->"
 COST_MARKER = "<!-- factory:cost -->"
+PROGRESS_MARKER = "<!-- factory:progress -->"
+WATCH_INTERVAL = 30
+ACTIVE = {"intake", "spec", "build", "gate", "review", "approve", "merging"}
+PROGRESS_TEXT_LIMIT = 200
 
 TRANSITIONS = {
     "intake": {"needs-info", "rejected", "spec"},
@@ -271,6 +276,36 @@ def publish_cost(job):
         print(f"job: warning: couldn't publish cost for {job['id']}: {e}", file=sys.stderr)
 
 
+def bounded(text, limit=PROGRESS_TEXT_LIMIT):
+    """One bounded line, safe for a comment payload and a Project text cell."""
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[:limit - 3].rstrip() + "..."
+
+
+def progress_payload(job):
+    progress = job.get("progress") or {}
+    payload = {key: bounded(progress[key]) for key in
+               ("activity", "current_file", "command", "test_output")
+               if progress.get(key)}
+    payload["updated"] = progress.get("updated") or now()
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def publish_progress(job):
+    """Maintain exactly one trusted progress comment; heartbeat on every sync."""
+    body = f"{PROGRESS_MARKER}\n{progress_payload(job)}"
+    try:
+        if job.get("progress_comment_id"):
+            gh_json("api", f"repos/{{owner}}/{{repo}}/issues/comments/{job['progress_comment_id']}",
+                    "-X", "PATCH", "-f", f"body={body}")
+        else:
+            created = gh_json("api", f"repos/{{owner}}/{{repo}}/issues/{job['issue']}/comments",
+                              "-X", "POST", "-f", f"body={body}")
+            job["progress_comment_id"] = created["id"]
+    except (Refused, OSError, ValueError, KeyError, TypeError) as e:
+        print(f"job: warning: couldn't publish progress for {job['id']}: {e}", file=sys.stderr)
+
+
 def label(kind, number, add=None, remove=None):
     args = [kind, "edit", str(number)]
     if add:
@@ -288,62 +323,198 @@ def transcripts_dir():
     return config / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(REPO))
 
 
-def prompt_text(line):
-    content = json.loads(line)["message"]["content"]
+def session_files(job):
+    root = job_dir(job["id"]) / "sessions"
+    if not root.exists():
+        return []
+    files = []
+    for path in root.rglob("*.jsonl"):
+        try:
+            files.append((path.stat().st_mtime_ns, str(path), path))
+        except OSError as e:
+            print(f"job: warning: couldn't stat transcript {path}: {e}", file=sys.stderr)
+    return [path for _, _, path in sorted(files)]
+
+
+def transcript_entries(path):
+    """Yield complete JSON objects; a concurrently written final line is ignored."""
+    try:
+        lines = path.read_text().splitlines()
+    except OSError as e:
+        print(f"job: warning: couldn't read transcript {path}: {e}", file=sys.stderr)
+        return
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            if number != len(lines):
+                print(f"job: warning: malformed transcript line {path}:{number}", file=sys.stderr)
+            continue
+        if isinstance(entry, dict):
+            yield number, entry
+
+
+def tool_activity(job, entry):
+    if entry.get("type") != "assistant":
+        return None
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, list):
+        return None
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "tool_use":
+            continue
+        name = block.get("name")
+        tool_input = block.get("input")
+        if name not in {"read", "edit", "write", "bash"} or not isinstance(tool_input, dict):
+            continue
+        if name == "bash":
+            command = tool_input.get("command")
+            if not isinstance(command, str) or not command.strip():
+                continue
+            command = bounded(command, 180)
+            return {"activity": bounded(f"Running {command}"), "command": command}
+        value = tool_input.get("path") or tool_input.get("file_path")
+        if not isinstance(value, str) or not value.strip():
+            continue
+        path = Path(value)
+        if path.is_absolute():
+            try:
+                value = str(path.relative_to(job["worktree"]))
+            except ValueError:
+                try:
+                    value = str(path.relative_to(REPO))
+                except ValueError:
+                    value = str(path)
+        activity = {"read": "Reading", "edit": "Editing", "write": "Writing"}[name]
+        result = {"activity": bounded(f"{activity} {value}")}
+        if name in {"edit", "write"}:
+            result["current_file"] = bounded(value)
+        return result
+    return None
+
+
+def derive_activity(job):
+    """Newest supported assistant tool call, ordered by file mtime then entry."""
+    latest = None
+    for path in session_files(job):
+        for _, entry in transcript_entries(path):
+            activity = tool_activity(job, entry)
+            if activity is not None:
+                latest = activity
+    return latest
+
+
+def gate_output(job):
+    if job["stage"] in {"gate", "merging"} and job["round"]:
+        name = "merge-checks" if job["stage"] == "merging" else "checks"
+        summary = round_dir(job) / f"{name}.md"
+        if summary.exists():
+            verdict = header(summary).get("GATE")
+            if verdict in {"PASS", "FAIL"}:
+                return f"Gate {verdict}"
+        log = round_dir(job) / f"{name}.log"
+        try:
+            lines = [line for line in log.read_text().splitlines() if line.strip()] if log.exists() else []
+        except OSError as e:
+            print(f"job: warning: couldn't read gate log {log}: {e}", file=sys.stderr)
+            lines = []
+        return bounded(lines[-1]) if lines else "Gate running; waiting for output"
+    return f"Gate {job['gate']}" if job.get("gate") in {"PASS", "FAIL"} else None
+
+
+def derive_progress(job):
+    progress = derive_activity(job) or {"activity": None}
+    output = gate_output(job)
+    if output:
+        progress["test_output"] = output
+    progress["updated"] = now()
+    return progress
+
+
+def prompt_text(entry):
+    message = entry.get("message") or {}
+    content = message.get("content") if isinstance(message, dict) else None
     if isinstance(content, str):
         return content
+    if not isinstance(content, list):
+        return ""
     return " ".join(b.get("text", "") for b in content if isinstance(b, dict))
 
 
-def transcript_usage(job):
-    """API-equivalent cost and token usage for subagents belonging to this job.
+def usage_tokens(usage):
+    return (usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+            + usage.get("cache_creation_input_tokens", 0) + usage.get("cache_read_input_tokens", 0))
 
-    Kimchi writes each subagent's messages, with model and token usage, to
-    <config>/projects/<project>/<session>/subagents/agent-<id>.jsonl. Every
-    factory prompt starts with `Job folder: <path>`, which ties a transcript to
-    its job across sessions.
-    """
-    needle = f"Job folder: {job_dir(job['id'])}/"
+
+def usage_cost(model, usage):
     prices = CONFIG["prices_usd_per_mtok"]
+    if usage_tokens(usage) == 0 or not isinstance(model, str):
+        return 0.0
+    if model not in prices:
+        matching = [k for k in prices if model.endswith(k.split("/")[-1])]
+        if not matching:
+            return 0.0
+        model = matching[0]
+    p = prices[model]
+    split = usage.get("cache_creation") or {}
+    write_1h = split.get("ephemeral_1h_input_tokens", 0)
+    write_5m = usage.get("cache_creation_input_tokens", 0) - write_1h
+    return (usage.get("input_tokens", 0) * p["input"]
+            + usage.get("output_tokens", 0) * p["output"]
+            + write_5m * p["cache_write_5m"]
+            + write_1h * p["cache_write_1h"]
+            + usage.get("cache_read_input_tokens", 0) * p["cache_read"]) / 1e6
+
+
+def transcript_usage_file(path, controlled, needle):
+    entries = list(transcript_entries(path))
+    if not controlled and (not entries or needle not in prompt_text(entries[0][1])):
+        return 0.0, 0
+    usage_by_message = {}
+    for number, entry in entries:
+        msg = entry.get("message")
+        if (entry.get("type") == "assistant" and isinstance(msg, dict)
+                and isinstance(msg.get("usage"), dict) and msg["usage"]):
+            message_id = msg.get("id") or f"line-{number}"
+            usage_by_message[message_id] = (msg.get("model"), msg["usage"])
+    cost = sum(usage_cost(model, usage) for model, usage in usage_by_message.values())
+    tokens = sum(usage_tokens(usage) for _, usage in usage_by_message.values())
+    return cost, tokens
+
+
+def transcript_usage(job):
+    """API-equivalent cost and tokens from controlled and matching legacy transcripts."""
     cost = 0.0
     tokens_total = 0
+    seen = set()
+    controlled = session_files(job)
+    for path in controlled:
+        physical = path.resolve()
+        if physical in seen:
+            continue
+        seen.add(physical)
+        file_cost, file_tokens = transcript_usage_file(path, True, "")
+        cost += file_cost
+        tokens_total += file_tokens
+    needle = f"Job folder: {job_dir(job['id'])}/"
     transcripts = transcripts_dir()
-    if not transcripts.exists():
-        return 0.0, 0
-    for path in transcripts.glob("*/subagents/agent-*.jsonl"):
-        with path.open() as f:
-            first = f.readline()
-            if not first or needle not in prompt_text(first):
+    if transcripts.exists():
+        for path in sorted(transcripts.glob("*/subagents/agent-*.jsonl")):
+            physical = path.resolve()
+            if physical in seen:
                 continue
-            usage_by_message = {}
-            for line in f:
-                entry = json.loads(line)
-                msg = entry.get("message")
-                if entry.get("type") == "assistant" and isinstance(msg, dict) and msg.get("usage"):
-                    usage_by_message[msg["id"]] = (msg["model"], msg["usage"])
-        for model, u in usage_by_message.values():
-            tokens = (u.get("input_tokens", 0) + u.get("output_tokens", 0)
-                      + u.get("cache_creation_input_tokens", 0) + u.get("cache_read_input_tokens", 0))
-            tokens_total += tokens
-            if tokens == 0:
-                continue
-            if model not in prices:
-                # Try to find a matching model by suffix
-                matching = [k for k in prices if model.endswith(k.split("/")[-1])]
-                if matching:
-                    model = matching[0]
-                else:
-                    continue  # Skip unknown models
-            p = prices[model]
-            split = u.get("cache_creation") or {}
-            write_1h = split.get("ephemeral_1h_input_tokens", 0)
-            write_5m = u.get("cache_creation_input_tokens", 0) - write_1h
-            cost += (u.get("input_tokens", 0) * p["input"]
-                     + u.get("output_tokens", 0) * p["output"]
-                     + write_5m * p["cache_write_5m"]
-                     + write_1h * p["cache_write_1h"]
-                     + u.get("cache_read_input_tokens", 0) * p["cache_read"]) / 1e6
+            seen.add(physical)
+            file_cost, file_tokens = transcript_usage_file(path, False, needle)
+            cost += file_cost
+            tokens_total += file_tokens
     return round(cost, 2), int(tokens_total)
+
+
+def cost_usd(job):
+    return transcript_usage(job)[0]
 
 
 # ---- Sync: fields derived from files ---------------------------------------
@@ -372,6 +543,16 @@ def sync(job):
                 m = re.fullmatch(r"VERDICT:\s*(PASS|CHANGES)", line or "")
                 job["reviews"][r] = m.group(1) if m else ("pending" if line is None else "invalid")
     job["cost_usd"], job["tokens_total"] = transcript_usage(job)
+    job["progress"] = derive_progress(job)
+    return job
+
+
+def sync_and_publish(job):
+    """Persist derived local state even when either remote publication fails."""
+    job = sync(job)
+    publish_cost(job)
+    publish_progress(job)
+    save(job)
     return job
 
 
@@ -558,6 +739,7 @@ def advance(job, stage, execution_exhaustion=False):
     job["ended"] = now() if stage in TERMINAL | WAITING else None
     job["retry_active"] = {}
     publish_cost(job)
+    publish_progress(job)
     return job
 
 
@@ -778,7 +960,9 @@ def cmd_create(number):
         "intake": None, "agents": None, "gate": None, "reviews": {},
         "retries": [], "retry_active": {},
         "cost_usd": 0.0, "tokens_total": 0, "started": now(), "ended": None,
+        "progress": {"activity": None, "updated": now()},
     }
+    (job_dir(job_id) / "sessions").mkdir()
     write_issue_md(job)
     save(job)
     print(job_id)
@@ -905,6 +1089,50 @@ def cmd_agents(job, spec):
     save(job)
 
 
+def cmd_watch(job_id, sleeper=None, runner=None):
+    """Run one independent publisher without taking the transition lock."""
+    sleeper = sleeper or time.sleep
+    runner = runner or subprocess.run
+    d = job_dir(job_id)
+    lock_path = d / ".watch.lock"
+    try:
+        lock = lock_path.open("w")
+    except OSError as e:
+        print(f"job: warning: couldn't open watch lock for {job_id}: {e}", file=sys.stderr)
+        return
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"{job_id}: watch already running")
+            return
+        while True:
+            try:
+                job = json.loads((d / "job.json").read_text())
+            except (OSError, ValueError) as e:
+                print(f"job: warning: couldn't read {job_id}/job.json: {e}", file=sys.stderr)
+                return
+            if job["stage"] not in ACTIVE:
+                return
+            result = runner([str(BIN / "job"), "sync", job_id], cwd=REPO,
+                            capture_output=True, text=True, check=False)
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout).strip()
+                print(f"job: warning: sync failed for {job_id}: {detail}", file=sys.stderr)
+            try:
+                job = json.loads((d / "job.json").read_text())
+            except (OSError, ValueError) as e:
+                print(f"job: warning: couldn't read {job_id}/job.json: {e}", file=sys.stderr)
+                return
+            if job["stage"] not in ACTIVE:
+                return
+            sleeper(WATCH_INTERVAL)
+    except KeyboardInterrupt:
+        return
+    finally:
+        lock.close()
+
+
 def elapsed(job):
     start = datetime.fromisoformat(job["started"].replace("Z", "+00:00"))
     end = datetime.fromisoformat(job["ended"].replace("Z", "+00:00")) if job["ended"] else datetime.now(timezone.utc)
@@ -949,10 +1177,10 @@ def main(argv):
             cmd_reject(resolve(args[0]), sys.stdin.read())
         elif cmd == "agents" and len(args) == 2:
             cmd_agents(sync(resolve(args[0])), args[1])
+        elif cmd == "watch" and len(args) == 1:
+            cmd_watch(args[0])
         elif cmd == "sync" and len(args) == 1:
-            job = sync(resolve(args[0]))
-            publish_cost(job)
-            save(job)
+            job = sync_and_publish(resolve(args[0]))
             reviews = " ".join(f"{k}:{v}" for k, v in job["reviews"].items())
             print(f"{job['id']}: {job['stage']} round {job['round']} gate {job['gate'] or '-'} {reviews}".rstrip())
         elif cmd == "summary":

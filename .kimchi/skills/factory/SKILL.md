@@ -52,6 +52,7 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/bin/gate                        runs checks.sh in a worktree → round-N/checks.md
 <repo>/factory/bin/route                       risk + surfaces → the job's agents
 <repo>/factory/jobs/<job-id>/job.json          state, cost_usd and tokens_total; the dashboard reads it
+<repo>/factory/jobs/<job-id>/sessions/         controlled Kimchi JSONL transcripts for every agent
 <repo>/factory/jobs/<job-id>/issue.md          the issue, quoted as data
 <repo>/factory/jobs/<job-id>/intake.md         intake's decision, scope, risk, surfaces
 <repo>/factory/jobs/<job-id>/spec.md
@@ -70,7 +71,12 @@ agent and for the human, not for you. Your context has to last the whole run.
 ## Spawning agents
 
 Spawn every agent with the **Agent tool**, in the background (`run_in_background: true`),
-with `subagent_type` set to the agent's name from `.kimchi/agents/`. Pass `model` from 
+with `subagent_type` set to the agent's name from `.kimchi/agents/`. Every intake,
+spec-writer, builder, reviewer and approver launch uses Kimchi's absolute
+`--session-dir <repo>/factory/jobs/<job-id>/sessions` option. This also applies to
+resumed builders and every respawn after an orchestrator restart; create the directory
+first when resuming a pre-sessions job. Never ask agents to write progress files.
+Pass `model` from
 `job.json` `agents` for the reviewers, using the full Kimchi model identifier
 (e.g. `kimchi-dev/glm-5.3-flash`). For intake, spec-writer, builder and
 approver, pass the model from their agent definition:
@@ -83,6 +89,17 @@ Each agent replies with one line; you are notified when it finishes, and you
 advance that job then. While agents run, don't poll and don't wait: end your 
 turn with a one-line status.
 
+For every newly started or resumed active job, start
+`factory/bin/job watch <job-id>` in the background. The watcher publishes
+immediately and then every 30 seconds, parses controlled session tool calls for
+best-effort file activity, and streams gate-only output to one trusted Progress
+comment and the GitHub Projects **Progress** text field. Its separate non-blocking
+watch lock makes duplicate starts harmless; it never holds the normal transition
+lock between ticks. It exits on `needs-info`, `needs-human`, `merged`, `rejected`
+or interruption, so completed and waiting jobs need no manually orphaned process.
+This independent heartbeat does not change the rule that the orchestrator itself
+does not poll agents.
+
 Every prompt starts with the job's header, built from `job.json`:
 
 ```
@@ -90,10 +107,11 @@ Job: <id>. Job folder: <repo>/factory/jobs/<id>/. Main checkout: <repo>. Worktre
 ```
 
 `<header>` below means that line. Keep `Job folder: <path>/` exactly as shown:
-the job's cost and cumulative token usage are associated with it by that string.
-`factory/bin/job sync` saves both `cost_usd` and integer `tokens_total` from the
-same deduplicated transcript usage records; tokens from unpriced models still
-count toward `tokens_total` even though they add no cost.
+that string keeps legacy global-transcript cost matching compatible. New controlled
+sessions establish job ownership by their directory instead. `factory/bin/job sync`
+saves both `cost_usd` and integer `tokens_total` from the same deduplicated
+transcript usage records; tokens from unpriced models still count toward
+`tokens_total` even though they add no cost.
 
 Agents that open pages get ports. With `n` the job number (`004` → 4), the
 builder gets `5100 + 10n`, `reviewer-ux` `5101 + 10n` and `reviewer-ui`
@@ -186,7 +204,8 @@ it returns a valid build, read `build.md`'s first line:
 
 **gate.** Run `factory/bin/gate <id>`. Exit 2 uses the shared failure
 procedure with stage `gate`; exit 0 and 1 are verdicts, not execution errors.
-It prints `GATE: PASS` or `GATE: FAIL`.
+It prints `GATE: PASS` or `GATE: FAIL` and writes/flushes `checks.log`
+incrementally for the watcher's gate-only test output.
 
 - PASS: `factory/bin/job advance <id> review` and go to **review**.
 - FAIL: `factory/bin/job advance <id> build`. If it refuses because this was the
