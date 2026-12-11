@@ -1,7 +1,11 @@
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
+import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -82,6 +86,37 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(self.output(self.worktree, "rev-parse", "HEAD"), remote)
         self.assertFalse((self.folder / "build.md").exists())
         self.assertIsNotNone(self.job["build_ended"])
+
+    def test_job_sync_offers_once_and_synchronizes_finished_session(self):
+        remote = self.push_cloud_commit()
+        del self.job["teleport"]
+        self.job.update(agents={"reviewers": {}}, intake=None)
+        session = {"name": "factory-015-test", "workspaceId": "w1", "alive": False}
+        fixed = datetime(2025, 1, 1, 0, 30, tzinfo=timezone.utc)
+        job_script.gh_json.side_effect = lambda *args: {"id": 91} if args[0] == "api" else {"isDraft": False}
+        with mock.patch.object(job_script, "resolve", return_value=self.job), \
+                mock.patch.object(job_script, "transcript_usage", return_value=(0.0, 0)), \
+                mock.patch.object(job_script, "derive_progress", return_value={}), \
+                mock.patch.object(job_script, "stop_over_budget", return_value=False) as budget, \
+                mock.patch.object(job_script.workspace, "github_origin",
+                                  return_value="https://github.com/owner/repo.git"), \
+                mock.patch.object(job_script.workspace.ApiClient, "list_sessions",
+                                  side_effect=[[], [session]]), \
+                mock.patch.object(job_script, "datetime", wraps=datetime,
+                                  now=mock.Mock(return_value=fixed)), \
+                mock.patch.dict(os.environ, {"KIMCHI_API_KEY": "secret", "KIMCHI_ORG_ID": "org"}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            job_script.main(["sync", self.job["id"]])
+            self.assertEqual(self.job["teleport"]["state"], "offered")
+            job_script.main(["sync", self.job["id"]])
+        offers = [call for call in job_script.gh_json.call_args_list if call.args[0] == "api"]
+        self.assertEqual(len(offers), 1)
+        self.assertEqual(budget.call_count, 2)
+        self.assertEqual(self.job["stage"], "gate")
+        self.assertEqual(self.job["teleport"]["comment_id"], 91)
+        self.assertEqual(self.job["teleport"]["synchronized_commit"], remote)
+        self.assertEqual(self.output(self.worktree, "rev-parse", "HEAD"), remote)
+        self.assertFalse((self.folder / "build.md").exists())
 
     def test_no_new_commits_escalates_to_needs_human(self):
         job_script.complete_teleport(self.job)

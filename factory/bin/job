@@ -1710,6 +1710,7 @@ def main(argv):
         elif cmd == "sync" and len(args) == 1:
             job = sync(resolve(args[0]))
             stop_over_budget(job)
+            sync_teleport(job)
             publish_cost(job)
             publish_progress(job)
             save(job)
