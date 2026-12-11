@@ -503,6 +503,21 @@ The GitHub Action needs a token with `project` scope:
 Any agent can instead use its complete model ID from `models.json` `overrides`.
 An override does not change which reviewers run.
 
+## Agent behavior evals
+
+`evals/` holds offline evals for agent behavior — routing order and label
+consistency against `factory/config.json`, and the pipeline's write/push
+boundaries under a hostile issue body. The default run is fully offline and
+deterministic (no `kimchi`, no `gh`, no writes outside temp directories);
+model-backed cases are opt-in behind `--model` / `EVALS_MODEL=1`:
+
+```bash
+python3 evals/run.py
+```
+
+See `evals/README.md` for the failure taxonomy, the case inventory and the
+opt-in mode. The evals are intentionally not part of `factory/checks.sh`.
+
 ## File Structure
 
 ```
@@ -511,6 +526,10 @@ An override does not change which reviewers run.
   agents/                    # Agent definitions
 .github/workflows/
   factory-board.yml          # Auto-sync to GitHub Projects
+  evals.yml                  # Offline agent-behavior evals on push/PR
+evals/
+  run.py                     # Single offline eval runner (routing + safety)
+  routing/, safety/          # Eval suites (unittest, stdlib only)
 factory/
   config.json                # Settings
   mcp.json                   # Default-off optional MCP launch policy
