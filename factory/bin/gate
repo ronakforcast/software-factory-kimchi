@@ -11,7 +11,9 @@ configured (KIMCHI_API_KEY, KIMCHI_ORG_ID, KIMCHI_GITHUB_TOKEN_SECRET_ID) the
 checks run in an isolated workspace; otherwise they run locally in the job's
 worktree. It also fails when the branch modifies or deletes a file matching
 config.json `protected_paths` (fnmatch patterns, where `*` also matches `/`).
-Adding new files is fine.
+Adding new files is fine. The same rule guards `factory/brain.md`: a branch
+may add the brain but never modify, delete or rename an existing one, so
+untrusted issue text can never change what future agents are told.
 """
 
 import fnmatch
@@ -28,6 +30,7 @@ REPO = Path(__file__).resolve().parents[2]
 FACTORY = REPO / "factory"
 CONFIG = json.loads((FACTORY / "config.json").read_text())
 CHECKS = FACTORY / "checks.sh"
+BRAIN = Path("factory") / "brain.md"
 TAIL = 80
 
 
@@ -53,6 +56,20 @@ def protected_changes(worktree):
             continue
         old = paths[0]  # for renames and copies, the original path
         if any(fnmatch.fnmatch(old, pattern) for pattern in CONFIG["protected_paths"]):
+            hits.append(f"{status[0]} {old}")
+    return hits
+
+
+def brain_changes(worktree):
+    """An existing factory/brain.md that the branch modified, deleted or renamed."""
+    diff = git(worktree, "diff", "--name-status", f"origin/{CONFIG['base_branch']}...HEAD")
+    hits = []
+    for line in diff.splitlines():
+        status, *paths = line.split("\t")
+        if status.startswith("A"):
+            continue
+        old = paths[0]  # for renames and copies, the original path
+        if old == str(BRAIN):
             hits.append(f"{status[0]} {old}")
     return hits
 
@@ -100,15 +117,17 @@ def gate(job_id, merge):
     round_dir = FACTORY / "jobs" / job_id / f"round-{job['round']}"
     commit = git(worktree, "rev-parse", "HEAD").strip()
     protected = protected_changes(worktree)
+    brain = brain_changes(worktree)
     name = "merge-checks" if merge else "checks"
     code, log, seconds = run_checks(worktree, round_dir / f"{name}.log", job_id)
-    verdict = "PASS" if code == 0 and not protected else "FAIL"
+    verdict = "PASS" if code == 0 and not protected and not brain else "FAIL"
     tail = "\n".join(log.rstrip().splitlines()[-TAIL:])
     execution = ("Kimchi Remote Workspace" if remote_configured()
                  else "local worktree (remote credentials not configured)")
     summary = [
         f"checks.sh {'passed' if code == 0 else f'failed with exit {code}'} in {seconds}s",
         f"Protected paths: {'changed: ' + ', '.join(protected) if protected else 'none changed'}",
+        f"Brain: {'changed: ' + ', '.join(brain) if brain else 'not changed'}",
         f"Commit {commit[:7]}" + (", synced with the latest main before merging" if merge else ""),
         f"Execution: {execution}",
         f"Workspace: {workspace.last_run.get('workspace_id', 'not created')}",
@@ -122,7 +141,8 @@ def gate(job_id, merge):
         + f"\n\n## checks.sh\nExit {code} in {seconds}s. Last {TAIL} lines of {name}.log:\n\n```\n{tail}\n```\n"
     )
     print(f"GATE: {verdict} ({job_id} round {job['round']}, checks.sh exit {code} in {seconds}s"
-          + (f", protected paths changed: {', '.join(protected)}" if protected else "") + ")")
+          + (f", protected paths changed: {', '.join(protected)}" if protected else "")
+          + (f", brain changed: {', '.join(brain)}" if brain else "") + ")")
     sys.exit(0 if verdict == "PASS" else 1)
 
 
