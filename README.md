@@ -13,6 +13,11 @@ GitHub Issue (labeled "factory")
    └────────┘
        │
        ▼
+   ┌────────┐  script + optional cheap classifier
+   │ Route  │────────────→ Reviewers/models + local execution decision
+   └────────┘
+       │
+       ▼
    ┌────────┐  auto
    │  Spec  │────────────→ spec.md
    └────────┘
@@ -46,6 +51,30 @@ Intake, spec writing, building and approval default to Kimchi's `auto` model.
 name for pinning a complete model ID. Reviewer selection and baseline models
 still come from risk and surfaces in `factory/config.json`; per-reviewer
 entries in `models.json` optionally override those baselines.
+
+## Post-intake execution routing
+
+After intake accepts a job and before spec, `factory/bin/route <id>` still selects reviewers
+and can also classify the job's size and requested execution. This classifier is **disabled
+by default** in `factory/execution-routing.json`. The separate file is required because
+`factory/config.json` is protected and cannot be changed by a factory job.
+
+When `execution_routing.enabled` is true, a read-only, non-interactive `kimchi -p` call sends
+the issue title/body and intake scope as untrusted data to `classifier_model`. Its complete
+response must be one JSON object with `size` (`small` or `large`), `execution` (`local` or
+`remote`), and an optional boolean `ferment`; prose, fences, extra keys and invalid types are
+rejected. The `size_execution` mapping caps remote requests by size; it does not require them.
+
+`factory/bin/job execution` validates and saves `size`, `requested`, `actual`,
+`fallback_reason`, and `classifier_model` in `job.json`. Actual agent execution remains local
+in this slice. Local requests have no fallback reason, size-policy denials say why, and allowed
+remote requests record that remote agent execution is not implemented. Classifier launch,
+timeout, output, and configuration failures are also non-fatal local fallbacks with null
+classification fields rather than retries or needs-human escalations. The optional ferment
+hint is not saved or acted on: only intake complexity `high` selects local Ferment.
+
+`job summary` and both dashboard card layouts show size, requested→actual execution, and any
+escaped fallback reason; legacy and disabled jobs use placeholders or omit the board line.
 
 ## Automatic execution retries
 
@@ -260,6 +289,7 @@ An override does not change which reviewers run.
   factory-board.yml          # Auto-sync to GitHub Projects
 factory/
   config.json                # Settings
+  execution-routing.json     # Default-off job size/execution classifier and local fallback
   retries.json               # Execution retry budgets and backoff
   models.json                # Pipeline auto default and per-agent overrides
   checks.sh                  # Your test/lint/build commands

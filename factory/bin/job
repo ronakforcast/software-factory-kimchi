@@ -16,6 +16,7 @@ Usage:
   job feedback <job>             needs-human → build, with your feedback (stdin) as feedback-<k>.md
   job reject <job>               needs-info or needs-human → rejected, with your reason (stdin) as rejection.md
   job agents <job> <json>        record the routed agent set (called by factory/bin/route)
+  job execution <job> <json>     record the execution decision (called by factory/bin/route)
   job sync <job>                 refresh progress, reviews, gate and cost; publish the board
   job watch <job>                sync immediately and every 30 seconds while the job is active
   job teleport <job> poll        offer/monitor teleport once; synchronize a finished session
@@ -518,7 +519,10 @@ def transcript_usage_file(path, controlled, needle):
     usage_by_message = {}
     for number, entry in entries:
         msg = entry.get("message")
-        if (entry.get("type") == "assistant" and isinstance(msg, dict)
+        is_assistant = (entry.get("type") == "assistant"
+                        or (entry.get("type") == "message" and isinstance(msg, dict)
+                            and msg.get("role") == "assistant"))
+        if (is_assistant and isinstance(msg, dict)
                 and isinstance(msg.get("usage"), dict) and msg["usage"]):
             message_id = msg.get("responseId") or msg.get("id") or f"line-{number}"
             usage_by_message[message_id] = (msg.get("model"), msg["usage"])
@@ -1600,6 +1604,33 @@ def cmd_agents(job, spec):
     save(job)
 
 
+def cmd_execution(job, spec):
+    if job["stage"] != "intake" or (job["intake"] or {}).get("decision") != "ACCEPT":
+        die(f"{job['id']}: route only an intake job that intake ACCEPTed")
+    try:
+        decision = json.loads(spec)
+    except ValueError as e:
+        raise Refused(f"invalid execution decision JSON: {e}") from e
+    require(isinstance(decision, dict) and set(decision) == {
+        "size", "requested", "actual", "fallback_reason", "classifier_model"
+    }, "execution decision must contain exactly size, requested, actual, fallback_reason and classifier_model")
+    require(decision["size"] is None or isinstance(decision["size"], str)
+            and decision["size"] in {"small", "large"}, "execution size must be small, large or null")
+    require(decision["requested"] is None or isinstance(decision["requested"], str)
+            and decision["requested"] in {"local", "remote"},
+            "requested execution must be local, remote or null")
+    require(decision["actual"] == "local", "actual execution must be local")
+    reason = decision["fallback_reason"]
+    require(reason is None or isinstance(reason, str) and 0 < len(reason) <= 240
+            and "\n" not in reason and "\r" not in reason,
+            "fallback_reason must be null or a non-empty single-line string of at most 240 characters")
+    model = decision["classifier_model"]
+    require(model is None or isinstance(model, str) and bool(model.strip()),
+            "classifier_model must be null or a non-empty string")
+    job["execution"] = decision
+    save(job)
+
+
 def cmd_watch(job_id, sleeper=None, runner=None):
     """Run one independent publisher without taking the transition lock."""
     sleeper = sleeper or time.sleep
@@ -1653,12 +1684,18 @@ def elapsed(job):
 
 def cmd_summary(args):
     jobs = [resolve(a) for a in args] if args else all_jobs()
-    rows = [("job", "issue", "stage", "round", "pr", "cost", "time", "build")]
+    rows = [("job", "issue", "stage", "round", "pr", "cost", "time", "build",
+             "size", "execution", "fallback")]
     for j in jobs:
         sync(j)  # for display only; the orchestrator owns the saved state
+        execution = j.get("execution") or {}
+        size = execution.get("size") or "-"
+        requested = execution.get("requested")
+        actual = execution.get("actual")
+        route = f"{requested}→{actual}" if requested and actual else "-"
         rows.append((j["id"], f"#{j['issue']}", j["stage"], str(j["round"]),
                      f"#{j['pr']}" if j["pr"] else "-", f"${j['cost_usd']:.2f}", elapsed(j),
-                     build_duration(j)))
+                     build_duration(j), size, route, execution.get("fallback_reason") or "-"))
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     for r in rows:
         print("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
@@ -1701,6 +1738,8 @@ def main(argv):
             cmd_reject(resolve(args[0]), sys.stdin.read())
         elif cmd == "agents" and len(args) == 2:
             cmd_agents(sync(resolve(args[0])), args[1])
+        elif cmd == "execution" and len(args) == 2:
+            cmd_execution(sync(resolve(args[0])), args[1])
         elif cmd == "watch" and len(args) == 1:
             cmd_watch(args[0])
         elif cmd == "teleport" and len(args) == 2 and args[1] == "poll":

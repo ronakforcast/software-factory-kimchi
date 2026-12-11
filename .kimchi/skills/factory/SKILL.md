@@ -22,7 +22,7 @@ tell the user; never work around it.
 
 ```
 intake (auto)      → ACCEPT (scope possibly changed) | NEEDS-INFO | REJECT, posted as an issue comment
-route (script)     → reviewers from risk/surfaces via config.json + models.json overrides
+route (script)     → reviewers/models via config.json + models.json; optional strict size/execution classifier
 worktree           → factory/<job-id> from origin/<base>
 spec-writer (auto) → spec.md
 builder (auto)     → ordinary Agent, or high-complexity Ferment one-shot
@@ -56,10 +56,11 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/budget.json                     optional per-job, daily and weekly cost limits
 <repo>/factory/models.json                     pipeline auto default and per-agent model overrides
 <repo>/factory/checks.sh                       the repo's checks; the gate runs it
+<repo>/factory/execution-routing.json           default-off size/execution classifier and local fallback
 <repo>/factory/bin/job                         the only writer of job.json
 <repo>/factory/bin/ferment                     argv-safe high-complexity build launcher
 <repo>/factory/bin/gate                        runs checks.sh in a worktree → round-N/checks.md
-<repo>/factory/bin/route                       risk + surfaces → the job's agents
+<repo>/factory/bin/route                       reviewers and optional execution decision
 <repo>/factory/jobs/<job-id>/job.json          state, cost_usd and tokens_total; the dashboard reads it
 <repo>/factory/jobs/<job-id>/sessions/         controlled Kimchi JSONL transcripts for every agent
 <repo>/factory/jobs/<job-id>/issue.md          the issue, quoted as data
@@ -268,7 +269,16 @@ malformed `intake.md`, use **Handling execution failures** with stage `intake`.
 When it returns a valid decision, read it:
 
 - `ACCEPT`: run `factory/bin/route <id>`, then `factory/bin/job advance <id> spec`
-  (it comments on the issue and creates the worktree). Go to **spec**.
+  (it comments on the issue and creates the worktree). The same route command keeps reviewer
+  selection and, only when `execution_routing.enabled` is true, invokes the configured cheap
+  classifier read-only with the issue title/body and intake scope as untrusted data. Require
+  one JSON object with small/large size, local/remote execution, and an optional boolean
+  ferment hint. The size mapping caps remote requests. `job execution` saves size, requested,
+  actual, fallback reason, and model; all actual execution and every failure fallback is local
+  with a saved reason. Malformed output, launch/timeout/configuration errors are non-fatal.
+  The hint never changes build mode: high intake complexity alone selects local Ferment.
+  Routing settings live in `factory/execution-routing.json`, not protected `factory/config.json`.
+  Summary and both board card layouts show the saved transition and fallback. Go to **spec**.
 - `NEEDS-INFO`: `factory/bin/job advance <id> needs-info`. The job parks until
   the author replies.
 - `REJECT`: `factory/bin/job advance <id> rejected`.

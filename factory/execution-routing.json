@@ -1,0 +1,11 @@
+{
+  "execution_routing": {
+    "enabled": false,
+    "classifier_model": "kimchi-dev/glm-5.3-flash",
+    "size_execution": {
+      "small": "local",
+      "large": "remote"
+    },
+    "fallback_execution": "local"
+  }
+}

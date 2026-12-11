@@ -125,7 +125,7 @@ issues labeled `factory`
 intake (auto) ── NEEDS-INFO → asks the author on the issue, waits for a reply
         │         REJECT     → says why on the issue, removes the label
         ▼ ACCEPT, maybe rescoped; rates risk + surfaces
-route (script)    picks reviewers from config.json, then applies models.json overrides
+route (script)    picks reviewers/models; optional size/execution classification
         ▼
 spec-writer (auto) → spec.md
         ▼
@@ -139,6 +139,17 @@ reviewers ─CHANGES───┘  code from risk, + ux & ui on UI changes, + sec
 approver (auto) ── APPROVE  → sync with main, gate again, gh pr merge
                 └─ ESCALATE → PR ready for you, issue labeled factory:needs-human
 ```
+
+### Post-intake execution routing
+
+The same `route` command can run a cheap read-only classifier after intake ACCEPT. It is off
+by default in `factory/execution-routing.json`, a separate file because `factory/config.json`
+is protected. The strict JSON decision and size policy are validated before `job execution`
+saves size, requested/actual execution, fallback reason, and classifier model. Every actual
+execution is local: remote policy requests and all classifier/configuration failures record a
+local fallback reason and continue normally. `job summary` and both board layouts expose the
+decision. Classifier output never controls Ferment; intake complexity `high` remains its only
+selector. See README.md for the response schema and policy details.
 
 ## Project Structure
 
@@ -156,6 +167,7 @@ approver (auto) ── APPROVE  → sync with main, gate again, gh pr merge
     approver.md               auto default   APPROVE or ESCALATE
 factory/
   config.json                 concurrency, rounds, labels, routing, protected paths, prices
+  execution-routing.json      default-off execution classifier, size caps, local fallback
   retries.json                per-stage execution-error budgets and exponential backoff
   budget.json                 opt-in per-job, UTC daily and ISO-weekly cost limits
   models.json                 pipeline default (auto) and per-agent model overrides
@@ -168,7 +180,7 @@ factory/
   bin/job                     the only writer of job.json; refuses illegal moves; merges
   bin/ferment                 literal-argv one-shot Ferment launcher for complex builds
   bin/gate                    reconstructs the job tree remotely → round-N/checks.md
-  bin/route                   risk + surfaces → the job's reviewers and models
+  bin/route                   reviewers plus optional size/execution classification
   dashboard.html              the board
   repos.json                 optional read-only registry of local checkouts
 ```

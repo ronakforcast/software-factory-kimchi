@@ -459,6 +459,18 @@ function fermentLine(job) {
   return `<div class="ferment"><strong>Ferment</strong><span>${esc(details)}</span>${grade !== null && grade !== undefined ? `<span> · grade ${esc(grade)}</span>` : ''}</div>`
 }
 
+function routingLine(job) {
+  const execution = job.execution
+  if (!execution) return ''
+  const classified = !!(execution.size && execution.requested && execution.actual)
+  if (!classified && !execution.fallback_reason) return ''
+  const transition = classified
+    ? `${execution.size} ${execution.requested}→${execution.actual}`
+    : `unclassified → ${execution.actual || 'local'}`
+  const reason = execution.fallback_reason ? `<span> · ${esc(execution.fallback_reason)}</span>` : ''
+  return `<div class="ferment routing"><strong>Routing</strong><span>${esc(transition)}</span>${reason}</div>`
+}
+
 function card(job, rounds, runningNow = false) {
   const live = LIVE.has(job.stage)
   const human = job.stage === 'needs-human'
@@ -486,6 +498,7 @@ function card(job, rounds, runningNow = false) {
       ${job.repoName ? `<div class="branch">${esc(job.repoName)}</div>` : ''}
       <div class="links">${links(job)}</div>
       ${fermentLine(job)}
+      ${routingLine(job)}
       ${runningNow ? `<div class="running-details">
         <div class="running-detail"><span>Stage</span><strong>${esc(job.stage)}</strong></div>
         <div class="running-detail"><span>Agent</span><span class="agents">${activeAgents(job)}</span></div>
