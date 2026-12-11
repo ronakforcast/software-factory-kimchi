@@ -57,6 +57,7 @@
   .slots[hidden] { display: none; }
   .slots progress { width: 120px; height: 8px; accent-color: var(--active); }
   .running-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 10px; }
+  .teleport { color: #79c0ff; border: 1px solid #386b94; border-radius: 4px; padding: 1px 5px; font-size: 11px; }
   .running-grid .card { min-width: 0; margin-bottom: 0; }
   .running-card .meta { flex-wrap: wrap; }
   .running-details { display: grid; gap: 4px; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); font-family: var(--mono); font-size: 10.5px; }
@@ -422,6 +423,22 @@ function elapsed(job) {
   return min >= 60 ? `${Math.floor(min / 60)}h${String(min % 60).padStart(2, '0')}m` : `${min}m`
 }
 
+function buildElapsed(job) {
+  const seconds = job.build_elapsed_seconds
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return ''
+  const min = Math.floor(seconds / 60)
+  const duration = min >= 60 ? `${Math.floor(min / 60)}h${String(min % 60).padStart(2, '0')}m` : `${min}m`
+  return `build ${duration}${job.long_build ? ' · long' : ''}`
+}
+
+function teleportBadge(job) {
+  const state = job.teleport?.state
+  const labels = { offered: 'teleport offered', active: 'cloud', done: 'teleported' }
+  if (!labels[state]) return ''
+  const details = [job.teleport.workspace, job.teleport.workspace_id, job.teleport.session_name].filter(Boolean).join(' · ')
+  return `<span class="teleport ${esc(state)}" aria-label="${esc(labels[state])}" title="${esc(details)}">${esc(labels[state])}</span>`
+}
+
 const link = (url, text) =>
   url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${text}</a>` : `<span>${text}</span>`
 
@@ -455,6 +472,7 @@ function card(job, rounds, runningNow = false) {
     !runningNow && risk ? `<span class="risk-${esc(risk)}">${esc(risk)}</span>` : '',
     `<span>$${Number(job.cost_usd).toFixed(2)}${runningNow ? ' API-equivalent' : ''}</span>`,
     `<span>${elapsed(job)}${runningNow ? ' elapsed' : ''}</span>`,
+    buildElapsed(job) ? `<span>${esc(buildElapsed(job))}</span>` : '',
   ].join('')
   return `
     <article class="card ${live ? 'live' : ''} ${human ? 'human' : ''} ${done ? 'done' : ''} ${job.stage} ${runningNow ? 'running-card' : ''}"
@@ -462,7 +480,7 @@ function card(job, rounds, runningNow = false) {
       <div class="card-top">
         ${live ? '<span class="pulse" aria-label="running"></span>' : ''}
         <span class="num">${esc(num)} · ${esc(slug.join('-'))}</span>
-        ${flag}
+        ${flag}${teleportBadge(job)}
       </div>
       <p class="feature">${esc(job.title)}</p>
       ${job.repoName ? `<div class="branch">${esc(job.repoName)}</div>` : ''}
@@ -678,7 +696,8 @@ async function refreshDrawer() {
   const job = jobs.find((j) => j.key === openJobId)
   if (!job) return
   const repo = job.repoName ? `${job.repoName} · ` : ''
-  $('d-num').textContent = `${repo}${job.id} · ${job.stage}${job.round ? ` · round ${job.round}` : ''} · $${Number(job.cost_usd).toFixed(2)} · ${elapsed(job)}`
+  $('d-num').textContent = `${repo}${job.id} · ${job.stage}${job.round ? ` · round ${job.round}` : ''} · $${Number(job.cost_usd).toFixed(2)} · ${elapsed(job)}${buildElapsed(job) ? ` · ${buildElapsed(job)}` : ''}`
+  $('d-title').setAttribute('aria-label', `${job.title}${job.teleport?.state ? ` · ${job.teleport.state}` : ''}`)
   $('d-title').textContent = job.title
   $('d-links').innerHTML = links(job)
 

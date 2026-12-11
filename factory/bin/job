@@ -18,6 +18,7 @@ Usage:
   job agents <job> <json>        record the routed agent set (called by factory/bin/route)
   job sync <job>                 refresh progress, reviews, gate and cost; publish the board
   job watch <job>                sync immediately and every 30 seconds while the job is active
+  job teleport <job> poll        offer/monitor teleport once; synchronize a finished session
   job summary [<job>...]         table of jobs: issue, stage, PR, cost, time
 
 <job> is a job id (004-dark-mode) or an issue number (12).
@@ -25,6 +26,7 @@ Usage:
 
 import fcntl
 import json
+import math
 import os
 import re
 import subprocess
@@ -41,11 +43,16 @@ BIN = FACTORY / "bin"
 CONFIG = json.loads((FACTORY / "config.json").read_text())
 RETRIES = FACTORY / "retries.json"
 BUDGET = FACTORY / "budget.json"
+TELEPORT_CONFIG = FACTORY / "teleport.json"
+sys.path.insert(0, str(BIN))
+import workspace  # noqa: E402
+
 LABELS = CONFIG["labels"]
 BASE = CONFIG["base_branch"]
 MARKER = "<!-- factory -->"
 COST_MARKER = "<!-- factory:cost -->"
 PROGRESS_MARKER = "<!-- factory:progress -->"
+TELEPORT_MARKER = "<!-- factory:teleport -->"
 WATCH_INTERVAL = 30
 ACTIVE = {"intake", "spec", "build", "gate", "review", "approve", "merging"}
 PROGRESS_TEXT_LIMIT = 200
@@ -553,6 +560,204 @@ def cost_usd(job):
     return transcript_usage(job)[0]
 
 
+# ---- Teleport: optional user-driven cloud handoff --------------------------
+
+
+def teleport_config(path=None):
+    """Read teleport settings; invalid values are never silently defaulted."""
+    path = Path(path or TELEPORT_CONFIG)
+    try:
+        config = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        raise Refused(f"invalid teleport configuration {path}: {e}") from e
+    require(isinstance(config, dict) and set(config) <= {"long_build_minutes", "workspace"},
+            "teleport.json: expected only long_build_minutes and workspace")
+    minutes = config.get("long_build_minutes")
+    require(isinstance(minutes, (int, float)) and not isinstance(minutes, bool)
+            and math.isfinite(minutes) and minutes > 0,
+            "teleport.json: long_build_minutes must be a positive number")
+    ref = config.get("workspace")
+    require(ref is None or (isinstance(ref, str) and ref.strip()
+                            and not re.search(r"\s", ref) and len(ref) <= 200),
+            "teleport.json: workspace must be null or a non-empty reference without whitespace")
+    return {"long_build_minutes": minutes, "workspace": ref}
+
+
+def timestamp(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def update_build_timing(job, at=None):
+    """Derive build duration without changing older jobs that have no timing."""
+    if not job.get("build_started"):
+        job["build_elapsed_seconds"] = None
+        job["long_build"] = False
+        return
+    end = timestamp(job["build_ended"]) if job.get("build_ended") else (at or datetime.now(timezone.utc))
+    seconds = max(0, int((end - timestamp(job["build_started"])).total_seconds()))
+    job["build_elapsed_seconds"] = seconds
+    job["long_build"] = seconds >= teleport_config()["long_build_minutes"] * 60
+
+
+def build_duration(job):
+    seconds = job.get("build_elapsed_seconds")
+    if seconds is None:
+        return "-"
+    minutes = seconds // 60
+    value = f"{minutes // 60}h{minutes % 60:02d}m" if minutes >= 60 else f"{minutes}m"
+    return f"build {value}" + (" long" if job.get("long_build") else "")
+
+
+def teleport_offer_body(job, origin, config):
+    name = f"factory-{job['id']}"
+    command = (f"/teleport --fast --git-repo {origin} --branch {job['branch']}"
+               + (f" --workspace {config['workspace']}" if config["workspace"] else "")
+               + f" {name}")
+    minutes = (job.get("build_elapsed_seconds") or 0) // 60
+    body = (f"### Factory: long-running build ({minutes}m)\n\n"
+            "This build crossed the configured threshold. **You must run this command in Kimchi TUI** "
+            "to hand off your session; the factory cannot migrate the builder subagent:\n\n"
+            f"```text\n{command}\n```\n\n"
+            "When cloud work is complete, use Kimchi's consented push/pull workflow so the new commits "
+            f"reach `origin/{job['branch']}`. The factory will monitor session `{name}` and resume at "
+            "the normal gate only after safely synchronizing those commits.")
+    return body, command
+
+
+def offer_teleport(job, config):
+    """Post the one lifetime offer, returning its persisted state."""
+    if job.get("teleport", {}).get("offered_at") or not job.get("long_build") or job["stage"] != "build":
+        return
+    raw_origin = git(job, "config", "--get", "remote.origin.url").stdout
+    origin = workspace.github_origin(raw_origin)
+    body, _command = teleport_offer_body(job, origin, config)
+    target = job["pr"] or job["issue"]
+    created = gh_json("api", f"repos/{{owner}}/{{repo}}/issues/{target}/comments",
+                      "-X", "POST", "-f", f"body={TELEPORT_MARKER}\n{body}")
+    require(isinstance(created, dict) and isinstance(created.get("id"), int),
+            "GitHub teleport comment returned no comment ID")
+    job["teleport"] = {
+        "state": "offered",
+        "offered_at": now(),
+        "session_name": f"factory-{job['id']}",
+        "workspace": config["workspace"],
+        "comment_id": created["id"],
+        "baseline_commit": git(job, "rev-parse", "HEAD").stdout.strip(),
+    }
+
+
+def teleport_error(job, error):
+    """Keep a bounded diagnostic without credentials or raw HTTP bodies."""
+    key = os.environ.get("KIMCHI_API_KEY", "")
+    message = workspace._redact(error, (key,))
+    message = re.sub(r"(?i)(x-api-key\s*[:=]\s*)\S+", r"\1<redacted>", message)
+    job.setdefault("teleport", {})["last_error"] = bounded(message, 500)
+
+
+def find_teleport_session(sessions, teleport):
+    name = teleport["session_name"]
+    reference = teleport.get("workspace")
+    matches = [item for item in sessions if isinstance(item, dict) and item.get("name") == name
+               and (not reference or item.get("workspaceId") == reference
+                    or item.get("workspaceName") == reference)]
+    if len(matches) > 1:
+        raise workspace.WorkspaceError(f"ambiguous Teleport session {name}")
+    if not matches:
+        return None
+    item = matches[0]
+    if not isinstance(item.get("workspaceId"), str) or not item["workspaceId"]:
+        raise workspace.WorkspaceError("Teleport session is missing workspaceId")
+    if not isinstance(item.get("alive"), bool):
+        raise workspace.WorkspaceError("Teleport session is missing a boolean alive state")
+    session_id = item.get("id", item.get("sessionId", name))
+    if not isinstance(session_id, str) or not session_id:
+        raise workspace.WorkspaceError("Teleport session has an invalid identifier")
+    return item, session_id
+
+
+def fail_teleport(job, why):
+    """Escalate a completed handoff without requiring a fabricated build.md."""
+    if job["stage"] == "needs-human":
+        return
+    escalate(job, "Teleport could not resume safely:\n\n" + why)
+    advance(job, "needs-human", teleport_failure=True)
+
+
+def complete_teleport(job):
+    """Fast-forward only a clean descendant of the commit captured at offer time."""
+    teleport = job["teleport"]
+    branch = job["branch"]
+    remote = f"origin/{branch}"
+    baseline = teleport["baseline_commit"]
+    fetched = git(job, "fetch", "origin", branch, check=False)
+    if fetched.returncode:
+        return fail_teleport(job, f"could not fetch `{remote}` after the cloud session ended.")
+    remote_result = git(job, "rev-parse", remote, check=False)
+    if remote_result.returncode:
+        return fail_teleport(job, f"`{remote}` does not exist; push the cloud commits with your consent.")
+    remote_head = remote_result.stdout.strip()
+    changed = git(job, "rev-list", "--count", f"{baseline}..{remote}", check=False)
+    if changed.returncode or not changed.stdout.strip().isdigit() or int(changed.stdout) == 0:
+        return fail_teleport(job, f"`{remote}` has no new commits after baseline `{baseline}`.")
+    if git(job, "status", "--porcelain").stdout.strip():
+        return fail_teleport(job, "the job worktree is dirty; local files were left untouched.")
+    local_head = git(job, "rev-parse", "HEAD").stdout.strip()
+    ancestor = git(job, "merge-base", "--is-ancestor", local_head, remote_head, check=False)
+    if ancestor.returncode:
+        return fail_teleport(job, f"local HEAD and `{remote}` diverged; refusing to reset or overwrite local work.")
+    fast_forward = git(job, "merge", "--ff-only", remote_head, check=False)
+    if fast_forward.returncode:
+        return fail_teleport(job, "the job worktree could not be fast-forwarded; local work was preserved.")
+    teleport["synchronized_commit"] = remote_head
+    try:
+        advanced = advance(job, "gate")
+    except (Refused, ExecutionError) as e:
+        return fail_teleport(job, f"the synchronized branch did not meet the normal gate requirements: {e}")
+
+
+def poll_teleport(job):
+    """One monitoring pass; only an offered/active build contacts the API."""
+    if job["stage"] != "build" or not job.get("teleport"):
+        return
+    teleport = job["teleport"]
+    if teleport.get("state") not in {"offered", "active"}:
+        return
+    key, org = os.environ.get("KIMCHI_API_KEY"), os.environ.get("KIMCHI_ORG_ID")
+    if not key or not org:
+        teleport_error(job, "missing KIMCHI_API_KEY or KIMCHI_ORG_ID; set both to monitor Teleport")
+        return
+    try:
+        client = workspace.ApiClient(key, org)
+        match = find_teleport_session(client.list_sessions(), teleport)
+    except (workspace.WorkspaceError, OSError, ValueError, TypeError) as e:
+        teleport_error(job, e)
+        return
+    teleport["last_poll_at"] = now()
+    teleport.pop("last_error", None)
+    if match is None:
+        teleport["last_error"] = bounded(f"session {teleport['session_name']} is not visible yet", 500)
+        return
+    item, session_id = match
+    teleport["workspace_id"] = item["workspaceId"]
+    teleport["session_id"] = session_id
+    if item["alive"]:
+        if teleport["state"] != "active":
+            teleport["active_at"] = now()
+        teleport["state"] = "active"
+        return
+    teleport["state"] = "done"
+    teleport["done_at"] = now()
+    complete_teleport(job)
+
+
+def sync_teleport(job):
+    if job["stage"] != "build":
+        return
+    config = teleport_config()
+    offer_teleport(job, config)
+    poll_teleport(job)
+
+
 # ---- Sync: fields derived from files ---------------------------------------
 
 
@@ -700,6 +905,8 @@ def sync(job):
         sync_ferment(job)
     job["cost_usd"], job["tokens_total"] = transcript_usage(job)
     job["progress"] = derive_progress(job)
+    update_build_timing(job)
+    sync_teleport(job)
     return job
 
 
@@ -837,9 +1044,13 @@ def next_round(job):
     job["gate"] = None
     job["reviews"] = {}
     job["retry_active"] = {}
+    job["build_started"] = now()
+    job["build_ended"] = None
+    job["build_elapsed_seconds"] = 0
+    job["long_build"] = False
 
 
-def advance(job, stage, execution_exhaustion=False, budget_stop=False):
+def advance(job, stage, execution_exhaustion=False, budget_stop=False, teleport_failure=False):
     old = job["stage"]
     exhausted = execution_exhaustion and stage == "needs-human" and old in RETRY_STAGES
     require(exhausted or stage in TRANSITIONS.get(old, set())
@@ -907,7 +1118,10 @@ def advance(job, stage, execution_exhaustion=False, budget_stop=False):
 
     elif old == "build" and stage == "gate":
         status = first_line(d / "build.md")
-        require(status == "STATUS: READY", f"build.md starts with {status!r}, not STATUS: READY")
+        teleported = (job.get("teleport", {}).get("state") == "done"
+                      and job["teleport"].get("synchronized_commit") == git(job, "rev-parse", "HEAD").stdout.strip())
+        require(status == "STATUS: READY" or teleported,
+                f"build.md starts with {status!r}, not STATUS: READY")
         require(not git(job, "status", "--porcelain").stdout.strip(), "the worktree has uncommitted changes")
         require(int(git(job, "rev-list", "--count", f"origin/{BASE}..HEAD").stdout) > 0,
                 f"{job['branch']} has no commits on top of origin/{BASE}")
@@ -922,9 +1136,10 @@ def advance(job, stage, execution_exhaustion=False, budget_stop=False):
             job["pr"], job["pr_url"] = prs[0]["number"], prs[0]["url"]
 
     elif old == "build":  # → needs-human
-        status = first_line(d / "build.md")
-        require(status == "STATUS: BLOCKED", f"build.md starts with {status!r}, not STATUS: BLOCKED")
-        escalate(job, "The builder is blocked:\n\n" + (section(d / "build.md", "Blocked") or "(no Blocked section)"))
+        if not teleport_failure:
+            status = first_line(d / "build.md")
+            require(status == "STATUS: BLOCKED", f"build.md starts with {status!r}, not STATUS: BLOCKED")
+            escalate(job, "The builder is blocked:\n\n" + (section(d / "build.md", "Blocked") or "(no Blocked section)"))
 
     elif old == "gate":
         checks = round_dir(job) / "checks.md"
@@ -989,6 +1204,9 @@ def advance(job, stage, execution_exhaustion=False, budget_stop=False):
         run(["git", "worktree", "remove", "--force", job["worktree"]])
         run(["git", "branch", "-D", job["branch"]], check=False)
 
+    if old == "build" and stage != "build":
+        job["build_ended"] = now()
+        update_build_timing(job)
     job["stage"] = stage
     job["ended"] = now() if stage in TERMINAL | WAITING else None
     job["retry_active"] = {}
@@ -1439,11 +1657,12 @@ def elapsed(job):
 
 def cmd_summary(args):
     jobs = [resolve(a) for a in args] if args else all_jobs()
-    rows = [("job", "issue", "stage", "round", "pr", "cost", "time")]
+    rows = [("job", "issue", "stage", "round", "pr", "cost", "time", "build")]
     for j in jobs:
         sync(j)  # for display only; the orchestrator owns the saved state
         rows.append((j["id"], f"#{j['issue']}", j["stage"], str(j["round"]),
-                     f"#{j['pr']}" if j["pr"] else "-", f"${j['cost_usd']:.2f}", elapsed(j)))
+                     f"#{j['pr']}" if j["pr"] else "-", f"${j['cost_usd']:.2f}", elapsed(j),
+                     build_duration(j)))
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     for r in rows:
         print("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
@@ -1488,6 +1707,10 @@ def main(argv):
             cmd_agents(sync(resolve(args[0])), args[1])
         elif cmd == "watch" and len(args) == 1:
             cmd_watch(args[0])
+        elif cmd == "teleport" and len(args) == 2 and args[1] == "poll":
+            job = sync_and_publish(resolve(args[0]))
+            state = job.get("teleport", {}).get("state", "off")
+            print(f"{job['id']}: teleport {state}; {job['stage']}")
         elif cmd == "sync" and len(args) == 1:
             job = sync(resolve(args[0]))
             stop_over_budget(job)

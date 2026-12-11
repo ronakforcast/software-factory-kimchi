@@ -87,3 +87,41 @@ gate, and a failed Ferment never falls back to the ordinary builder.
 - **#8 Progress**: `--session-dir` per job → parse JSONL transcripts for tool calls
 - **#11 Retry**: Exit code 74 = provider failure → retry with backoff
 - **#18 MCP**: `--mcp-config` per job
+
+## Factory Teleport integration
+
+Check prerequisites with `factory/bin/teleport check`, then let the watcher offer
+one command after `factory/teleport.json` (`long_build_minutes: 30`, optional
+`workspace: null`) is reached. A manual single pass is
+`factory/bin/teleport poll <job-id>`. The exact handoff contract is:
+
+```text
+/teleport --fast --git-repo <validated-origin> --branch <job-branch> [--workspace <configured-ref>] factory-<job-id>
+```
+
+Only the user types this in Kimchi TUI 0.1.52+ (macOS/Linux with `rsync`); no
+factory code invokes it, and it does not migrate the running builder subagent.
+`--fast` carries the local diff. Do not add `--allow-dirty`, `--force`,
+`--no-git-token`, or `--skip-session`. Cloud changes must use Kimchi's
+user-consented push/pull workflow before the factory can resume them from origin.
+
+With `KIMCHI_API_KEY` and `KIMCHI_ORG_ID`, the existing API client reads
+`GET /organizations/{orgId}/workspaces/-/sessions`, following `nextPageCursor`.
+Matching uses exact session `name`; configured workspace references are also
+enforced. The fields used are `workspaceId`, `alive`, and session `name`/identifier
+(`id` or `sessionId` when returned); `startedTime` and `agentMode` may be present
+but are not ownership evidence. Ambiguous, missing or malformed matches never
+complete a job. `alive: true` moves offered → active; `alive: false` records done
+before synchronizing. `job.json` records timestamps, IDs, offer comment/baseline,
+and a bounded redacted error, written only by `factory/bin/job`.
+
+A finished session fetches the branch and requires new baseline descendants, a
+clean local tree and a fast-forward. Success records the synchronized commit and
+continues build → gate without inventing `build.md`. No new commits, divergence,
+a dirty tree, failed pushed-branch/PR requirements, or ambiguous identity produce
+`needs-human`; transient transport errors remain monitoring errors. Dashboard
+`teleport offered` / `cloud` / `teleported` badges do not change stages.
+
+Teleport monitors a persistent user workspace. This is completely separate from
+`factory/bin/gate`'s disposable `factory-ci` workspace: Teleport never creates,
+deletes, suspends or resizes it, and CI lifecycle behavior is unchanged.

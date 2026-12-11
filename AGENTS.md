@@ -202,3 +202,36 @@ model ID. The orchestrator resolves the four pipeline stages with
 baseline models still come from risk and surfaces in `factory/config.json`;
 `models.json` can override a reviewer's baseline without changing reviewer
 selection.
+
+### Teleporting long builds
+
+`factory/teleport.json` sets `long_build_minutes` (default `30`) and an optional
+`workspace` reference (`null`). A new build round records `build_started`; sync
+adds `build_elapsed_seconds` and `long_build`, ending the attempt with
+`build_ended`. Execution retries do not restart this clock.
+
+When a build reaches the threshold, `factory/bin/job watch` posts one
+`<!-- factory:teleport -->` offer (PR first, issue otherwise). **The user runs
+the displayed `/teleport --fast --git-repo <origin> --branch <branch>
+[--workspace <ref>] factory-<job-id>` command in Kimchi TUI.** The factory never
+executes that command or migrates the builder subagent. The user must consent to
+Kimchi's push/pull workflow so cloud commits reach the job's origin branch.
+
+Check local support with `factory/bin/teleport check` (macOS/Linux, `rsync`,
+Kimchi TUI >= 0.1.52). Run `factory/bin/teleport poll <job-id>` for one monitoring
+pass; ordinary watch syncs already poll every 30 seconds. Both the helper and
+watcher mutate `job.json` only through `factory/bin/job`. Monitoring requires
+`KIMCHI_API_KEY` and `KIMCHI_ORG_ID` and matches the deterministic session name
+through the paginated Workspaces session API. Store neither credential in state.
+
+Teleport fields include `state` (`offered`, `active`, `done`), offer/active/done
+and last-poll timestamps, comment and baseline commit, workspace/session IDs,
+and bounded redacted `last_error`. The dashboard's `teleport offered`, `cloud`,
+and `teleported` badges are metadata, not new pipeline columns.
+
+After the session ends, only a clean worktree with new, fast-forwardable origin
+commits is synchronized, then the normal gate runs. Empty, divergent, dirty or
+otherwise unsafe results escalate to `needs-human`; transient API failures stay
+retryable. This persistent, user-owned Teleport workspace is never created,
+deleted, suspended or resized by the factory and is separate from the gate's
+disposable `factory-ci` workspace.
