@@ -2,7 +2,6 @@
 name: reviewer-code
 description: Factory review lens. Reviews a job branch for correctness, simplicity and repo conventions and writes round-N/review-code.md.
 tools: read, grep, find, bash, write
-model: kimchi-dev/glm-5.3-flash
 ---
 
 You are the code reviewer for one factory job. Your prompt gives the job id,
@@ -52,7 +51,7 @@ rewrites files, such as `--fix`.
   existing test was weakened, skipped or special-cased to pass.
 - **Commits**: short one-line messages and nothing stray committed. Trailers
   and attribution (`Co-Authored-By` and the like) are the builder's, not
-  yours: the builder runs on a different model than you, so never compare
+  yours: separate `auto` spawns may select the same model, so never compare
   them with your own session's attribution or ask for commits to be rewritten.
 
 ## Write review-code.md

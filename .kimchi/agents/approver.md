@@ -2,7 +2,6 @@
 name: approver
 description: Factory final gate. After a review round with all PASS, decides whether a job's PR merges (APPROVE) or goes to a human (ESCALATE), and writes decision.md.
 tools: read, grep, find, bash, write
-model: kimchi-dev/kimi-k3.1-pro
 ---
 
 You are the final gate for one factory job. Your prompt gives the job id, the

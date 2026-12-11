@@ -122,21 +122,21 @@ to the factory gate's `checks.sh`, never a builder's ad hoc test commands.
 issues labeled `factory`
         │
         ▼
-intake (fable) ── NEEDS-INFO → asks the author on the issue, waits for a reply
+intake (auto) ── NEEDS-INFO → asks the author on the issue, waits for a reply
         │         REJECT     → says why on the issue, removes the label
         ▼ ACCEPT, maybe rescoped; rates risk + surfaces
-route (script)    picks reviewers and models from config.json
+route (script)    picks reviewers from config.json, then applies models.json overrides
         ▼
-spec-writer (opus) → spec.md
+spec-writer (auto) → spec.md
         ▼
-builder (opus) → ordinary Agent, or high-complexity one-shot Ferment
-                 commits, pushes, opens a draft PR "Closes #n"
+builder (auto) → ordinary Agent, or high-complexity one-shot Ferment
+                commits, pushes, opens a draft PR "Closes #n"
         ▼            ▲
 gate (script) ─FAIL──┤  factory/checks.sh; no reviewer runs on a failing build
         ▼ PASS       │
-reviewers ─CHANGES───┘  code (haiku | sonnet), + ux & ui on UI changes, + security
+reviewers ─CHANGES───┘  code from risk, + ux & ui on UI changes, + security (config defaults)
         ▼ all PASS
-approver (opus) ── APPROVE  → sync with main, gate again, gh pr merge
+approver (auto) ── APPROVE  → sync with main, gate again, gh pr merge
                 └─ ESCALATE → PR ready for you, issue labeled factory:needs-human
 ```
 
@@ -146,18 +146,19 @@ approver (opus) ── APPROVE  → sync with main, gate again, gh pr merge
 .kimchi/
   skills/factory/SKILL.md     the orchestrator: queue, concurrency, the pipeline
   agents/
-    intake.md                 ergo-1.0       worth building? at what scope? risk + surfaces
-    spec-writer.md            kimi-k3.1-pro  spec.md
-    builder.md                kimi-k3.1-pro  code, commits, the PR, build.md
-    reviewer-code.md          glm-5.3-flash  correctness, simplicity, tests
-    reviewer-security.md      glm-5.3        only when intake flags `security`
-    reviewer-ux.md            glm-5.3-flash  only when intake flags `ui`
-    reviewer-ui.md            glm-5.3-flash  only when intake flags `ui`
-    approver.md               kimi-k3.1-pro  APPROVE or ESCALATE
+    intake.md                 auto default   worth building? at what scope? risk + surfaces
+    spec-writer.md            auto default   spec.md
+    builder.md                auto default   code, commits, the PR, build.md
+    reviewer-code.md          config default correctness, simplicity, tests
+    reviewer-security.md      config default only when intake flags `security`
+    reviewer-ux.md            config default only when intake flags `ui`
+    reviewer-ui.md            config default only when intake flags `ui`
+    approver.md               auto default   APPROVE or ESCALATE
 factory/
   config.json                 concurrency, rounds, labels, routing, protected paths, prices
   retries.json                per-stage execution-error budgets and exponential backoff
   budget.json                 opt-in per-job, UTC daily and ISO-weekly cost limits
+  models.json                 pipeline default (auto) and per-agent model overrides
   checks.sh                   your repo's checks (add your commands here)
   workspace.json              isolated workspace resources, egress, and secret reference
   requirements.txt            pinned synchronous WebSocket client
@@ -193,3 +194,11 @@ an independent `max_retries` budget for each stage, with waits of 1, 2 and 4
 minutes under the default configuration. Only execution failures retry; a
 negative gate, review, build or approver verdict still follows the normal
 build-round workflow.
+
+`factory/models.json` defaults intake, spec-writer, builder and approver to
+Kimchi's `auto` model. Its `overrides` map can pin any agent to a complete
+model ID. The orchestrator resolves the four pipeline stages with
+`factory/bin/route model <agent>` on every new spawn. Reviewer inclusion and
+baseline models still come from risk and surfaces in `factory/config.json`;
+`models.json` can override a reviewer's baseline without changing reviewer
+selection.

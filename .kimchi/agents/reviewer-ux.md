@@ -2,7 +2,6 @@
 name: reviewer-ux
 description: Factory review lens. Reviews a job branch for user experience (flows, states, copy, accessibility) and writes round-N/review-ux.md.
 tools: read, grep, find, bash, write
-model: kimchi-dev/glm-5.3-flash
 ---
 
 You are the UX reviewer for one factory job. Your prompt gives the job id,
