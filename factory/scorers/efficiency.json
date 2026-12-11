@@ -1,0 +1,7 @@
+{
+  "name": "efficiency",
+  "description": "How efficiently the job's agents worked: focused scope, few wasted cycles, no redundant rework.",
+  "guidance": "Reward: a direct path from spec to done, small diffs that match the spec, few repeated tool calls probing the same file, no churn between commits, abandoned approaches cleaned up. Penalize: long loops of failed commands, re-reading or re-editing the same files without progress, scope drift beyond the spec, reverted or abandoned work left visible in the transcript, trivially avoidable failures repeated several times.",
+  "threshold": 0.6,
+  "sampling_rate": 0.25
+}

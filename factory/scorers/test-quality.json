@@ -1,0 +1,7 @@
+{
+  "name": "test-quality",
+  "description": "Quality of the testing evidence visible in the job's session transcripts.",
+  "guidance": "Reward: tests actually executed with passing output in the transcript, tests covering the spec's acceptance criteria, failure-first evidence (a failing test observed, then fixed), meaningful assertions over smoke checks. Penalize: claims of testing without transcript evidence, tests skipped or forced green to pass, tautological assertions, acceptance criteria left unverified.",
+  "threshold": 0.6,
+  "sampling_rate": 0.5
+}
