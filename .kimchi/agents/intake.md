@@ -1,6 +1,6 @@
 ---
 name: intake
-description: Factory step 1. Reads a GitHub issue and decides whether it is worth building and at what scope (ACCEPT, NEEDS-INFO or REJECT), rates its risk and surfaces, and writes intake.md.
+description: Factory step 1. Reads a GitHub issue and decides whether it is worth building and at what scope (ACCEPT, NEEDS-INFO or REJECT), rates its risk, execution complexity and surfaces, and writes intake.md.
 tools: read, grep, find, write
 model: kimchi-dev/ergo-1.0
 ---
@@ -43,6 +43,9 @@ For ACCEPT, rate:
 - **Risk**: `low` (contained change, easy to verify, nothing sensitive),
   `medium` (several files or behaviours, or shared code), `high` (data,
   money, auth, migrations, concurrency, or anything hard to undo).
+- **Complexity**: independent of risk, `high` when the execution benefits from
+  autonomous multi-phase Ferment work; otherwise `low` or `medium` for the
+  ordinary builder. Complexity never changes reviewer routing.
 - **Surfaces**: `ui` if a user will see the change on a page or screen,
   `security` if it touches auth, permissions, user input reaching queries,
   shells or HTML, secrets, or payments. Both, or `none`.
@@ -52,6 +55,7 @@ For ACCEPT, rate:
 ```markdown
 DECISION: ACCEPT | NEEDS-INFO | REJECT
 RISK: low | medium | high
+COMPLEXITY: low | medium | high
 SURFACES: ui, security | ui | security | none
 RESCOPED: yes | no
 
@@ -70,9 +74,9 @@ Two or three sentences on the decision, citing the code you looked at.
 For NEEDS-INFO only: numbered questions for the author.
 ```
 
-- The four header lines come first, then a blank line. Write `RISK`,
-  `SURFACES` and `RESCOPED` on every decision; for NEEDS-INFO and REJECT,
-  write your best guess.
+- The five header lines come first, then a blank line. Every ACCEPT must record
+  `COMPLEXITY`. Write `RISK`, `COMPLEXITY`, `SURFACES` and `RESCOPED` on every
+  decision; for NEEDS-INFO and REJECT, write your best guess.
 - `## Summary` comes right after the header: 3 to 5 short bullets a human can
   skim on the dashboard. The detail goes in the sections below it.
 - `RESCOPED: yes` when your Scope differs from what the issue asked for.

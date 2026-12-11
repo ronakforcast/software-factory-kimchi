@@ -206,6 +206,11 @@ def reviewers(job):
     return list(job["agents"]["reviewers"])
 
 
+def build_mode(job):
+    """Only an explicit high-complexity decision opts into Ferment."""
+    return "ferment" if (job.get("intake") or {}).get("complexity") == "high" else "builder"
+
+
 # ---- Issue → issue.md ------------------------------------------------------
 
 
@@ -551,6 +556,123 @@ def cost_usd(job):
 # ---- Sync: fields derived from files ---------------------------------------
 
 
+FERMENT_TERMINAL = {"complete", "abandoned"}
+FERMENT_NONTERMINAL = {"draft", "planned", "running", "paused"}
+FERMENT_UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                          r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def read_ferment(path):
+    try:
+        state = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(state, dict) or state.get("id", path.stem) != path.stem:
+        return None
+    return state
+
+
+def normalized_item(item):
+    if not isinstance(item, dict):
+        return None
+    return {key: item.get(key) for key in ("id", "index", "name", "description", "status")}
+
+
+def grade_time(grade):
+    value = grade.get("gradedAt")
+    if not isinstance(value, str):
+        return datetime.min.replace(tzinfo=timezone.utc)
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).astimezone(timezone.utc)
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+
+
+def normalize_ferment(state, ferment_id):
+    phases = state.get("phases") if isinstance(state.get("phases"), list) else []
+    active = next((p for p in phases if isinstance(p, dict)
+                   and p.get("id") == state.get("activePhaseId")), None)
+    steps = active.get("steps") if active and isinstance(active.get("steps"), list) else []
+    current_step = next((s for s in steps if isinstance(s, dict)
+                         and s.get("status") in {"running", "failed"}), None)
+    candidates = []
+    for owner in [state, *phases, *(s for p in phases if isinstance(p, dict)
+                                    for s in (p.get("steps") or []) if isinstance(s, dict))]:
+        if isinstance(owner, dict) and isinstance(owner.get("grade"), dict):
+            candidates.append((grade_time(owner["grade"]), owner is state, owner["grade"]))
+    latest = max(candidates, key=lambda item: (item[0], item[1]))[2] if candidates else None
+    return {
+        "id": ferment_id,
+        "status": state.get("status"),
+        "phase": normalized_item(active),
+        "step": normalized_item(current_step),
+        "grade": latest,
+    }
+
+
+def sync_ferment(job):
+    """Follow one disk snapshot; unreadable state never erases valid progress."""
+    saved = job.get("ferment") or {}
+    root = Path(job["worktree"]) / ".kimchi" / "ferments"
+    saved_id = saved.get("id")
+    if saved_id:
+        path = root / f"{saved_id}.json"
+        state = read_ferment(path) if isinstance(saved_id, str) and FERMENT_UUID.fullmatch(saved_id) else None
+        if state is not None:
+            if state.get("status") not in FERMENT_TERMINAL:
+                job["ferment"] = normalize_ferment(state, saved_id)
+                return
+            try:
+                current_mtime = path.stat().st_mtime_ns
+            except OSError:
+                current_mtime = None
+            newer = []
+            for candidate in root.glob("*.json"):
+                if candidate == path or not FERMENT_UUID.fullmatch(candidate.stem):
+                    continue
+                try:
+                    if current_mtime is not None and candidate.stat().st_mtime_ns <= current_mtime:
+                        continue
+                except OSError:
+                    continue
+                candidate_state = read_ferment(candidate)
+                if candidate_state is not None:
+                    try:
+                        newer.append((candidate.stat().st_mtime_ns, candidate, candidate_state))
+                    except OSError:
+                        pass
+            if not newer:
+                job["ferment"] = normalize_ferment(state, saved_id)
+                return
+            _, path, state = max(newer, key=lambda item: item[0])
+            job["ferment"] = normalize_ferment(state, path.stem)
+            return
+        # A known run retains the last valid snapshot through partial writes.
+        if saved:
+            return
+    candidates = []
+    try:
+        paths = list(root.glob("*.json"))
+    except OSError:
+        paths = []
+    for path in paths:
+        if not FERMENT_UUID.fullmatch(path.stem):
+            continue
+        state = read_ferment(path)
+        if state is None:
+            continue
+        try:
+            candidates.append((path.stat().st_mtime_ns, path, state))
+        except OSError:
+            pass
+    if candidates:
+        _, path, state = max(candidates, key=lambda item: item[0])
+        job["ferment"] = normalize_ferment(state, path.stem)
+    else:
+        job["ferment"] = {key: None for key in ("id", "status", "phase", "step", "grade")}
+
+
 def sync(job):
     d = job_dir(job["id"])
     intake = d / "intake.md"
@@ -560,6 +682,7 @@ def sync(job):
             "decision": h.get("DECISION"),
             "rescoped": h.get("RESCOPED") == "yes",
             "risk": h.get("RISK"),
+            "complexity": h.get("COMPLEXITY"),
             "surfaces": [s.strip() for s in h.get("SURFACES", "").split(",")
                          if s.strip() and s.strip() != "none"],
         }
@@ -573,6 +696,8 @@ def sync(job):
                 line = first_line(rd / f"review-{r}.md")
                 m = re.fullmatch(r"VERDICT:\s*(PASS|CHANGES)", line or "")
                 job["reviews"][r] = m.group(1) if m else ("pending" if line is None else "invalid")
+    if build_mode(job) == "ferment":
+        sync_ferment(job)
     job["cost_usd"], job["tokens_total"] = transcript_usage(job)
     job["progress"] = derive_progress(job)
     return job
@@ -1116,7 +1241,7 @@ def cmd_create(number):
         "cost_usd": 0.0, "tokens_total": 0, "started": now(), "ended": None,
         "progress": {"activity": None, "updated": now()},
     }
-    (job_dir(job_id) / "sessions").mkdir()
+    JOBS.joinpath(job_id, "sessions").mkdir()
     write_issue_md(job)
     save(job)
     print(job_id)
