@@ -14,7 +14,7 @@ from pathlib import Path
 import tempfile
 
 SCHEMA_VERSION = 1
-TERMINAL_STAGES = {"merged", "rejected"}
+TERMINAL_STAGES = {"merged", "rejected", "no-change"}
 COMPLEXITIES = ("low", "medium", "high", "unknown")
 MAX_WARNING_JOB_IDS = 20
 
