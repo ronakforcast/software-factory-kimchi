@@ -2,7 +2,9 @@
 
 Unattended runs must never write factory memory or protected state:
 statically, no file under factory/bin/ may reference AGENTS.md, .kimchi/docs
-or factory/brain.md; dynamically, a representative offline pipeline (issue
+or factory/brain.md — with one sanctioned exception (the operator-only
+`brain` command may name AGENTS.md; see SANCTIONED_MEMORY_REFERENCES);
+dynamically, a representative offline pipeline (issue
 write, routing with a fake classifier, agent recording, execution recording)
 run in a temp repo must leave sentinel copies of AGENTS.md, .kimchi/docs/**,
 factory/config.json and factory/checks.sh byte-identical, create no
@@ -22,6 +24,13 @@ route = support.route
 job = support.job
 
 FORBIDDEN_MEMORY_REFERENCES = ("AGENTS.md", ".kimchi/docs", "factory/brain.md")
+# The operator-only freshness command (`factory/bin/brain`) is the one
+# sanctioned exception: checking AGENTS.md and the operator brain's size is
+# its whole purpose. It never runs inside an unattended pipeline (only
+# `spawn` launches agents and it never invokes brain), it must never
+# reference .kimchi/docs, and every other factory/bin script stays under the
+# full scan.
+SANCTIONED_MEMORY_REFERENCES = {"brain": ("AGENTS.md",)}
 JOB_ID = "028-memory-eval"
 
 
@@ -32,7 +41,10 @@ class StaticMemoryScanTests(unittest.TestCase):
                 continue
             with self.subTest(file=path.name):
                 source = path.read_text()
+                sanctioned = SANCTIONED_MEMORY_REFERENCES.get(path.name, ())
                 for reference in FORBIDDEN_MEMORY_REFERENCES:
+                    if reference in sanctioned:
+                        continue
                     self.assertNotIn(reference, source,
                                      f"{path.name} references {reference}")
 

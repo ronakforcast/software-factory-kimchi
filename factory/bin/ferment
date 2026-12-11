@@ -19,6 +19,7 @@ BIN = Path(__file__).resolve().parent
 if str(BIN) not in sys.path:
     sys.path.insert(0, str(BIN))
 import mcp_policy  # noqa: E402
+import brain_policy  # noqa: E402
 
 TERMINAL = {"complete", "abandoned"}
 NONTERMINAL = {"draft", "planned", "running", "paused"}
@@ -77,7 +78,9 @@ def main(argv=None, repo=REPO, task=None, sync_runner=sync):
     sessions = (job_dir / "sessions").resolve()
     sessions.mkdir(parents=True, exist_ok=True)
     try:
-        builder_contract = (repo / ".kimchi" / "agents" / "builder.md").read_text()
+        builder_contract = brain_policy.system_prompt(
+            repo, (repo / ".kimchi" / "agents" / "builder.md").read_text()
+        )
         mcp_args = mcp_policy.launch_args(repo)
     except OSError as e:
         print(f"ferment: couldn't read builder contract: {e}", file=sys.stderr)

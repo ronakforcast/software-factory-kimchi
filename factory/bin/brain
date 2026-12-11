@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Paved-path freshness for the factory brain: report or repair doc drift.
+
+Usage:
+  brain [check]            scan docs for stale path references (default)
+  brain apply [--open-pr]  rewrite unique stale references, optionally PR
+
+`check` scans AGENTS.md, .kimchi/agents/*.md and
+.kimchi/skills/factory/SKILL.md (missing files are skipped). A stale
+reference is a backticked span such as `factory/bin/spwawn` whose first path
+segment exists at the repo root while the full path does not. It prints one
+file:line finding per stale reference plus an operator-brain line-count
+line: exit 0 when fresh, 1 when findings exist, 2 on usage or IO errors.
+`check` writes nothing and never runs git or gh.
+
+`apply` rewrites each stale reference that has exactly one
+difflib.get_close_matches match (cutoff 0.8) among existing repo paths and
+reports ambiguous or unmatched ones untouched. It consults only the repo
+tree and the scanned docs, never factory/jobs/, and never edits the
+operator brain. `apply --open-pr` is the only mode that runs git and gh:
+it creates branch factory/brain-freshness, commits only the applied doc
+fixes, pushes that new branch with -u (never a force push), and opens a
+draft PR against the configured base branch. The operator runs it locally
+against their own checkout; the pipeline never invokes it.
+"""
+
+import argparse
+import difflib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+BIN = Path(__file__).resolve().parent
+if str(BIN) not in sys.path:
+    sys.path.insert(0, str(BIN))
+import brain_policy  # noqa: E402
+
+BRANCH = "factory/brain-freshness"
+COMMIT_MESSAGE = "docs: refresh stale path references (factory/bin/brain)"
+PR_TITLE = "Refresh stale path references in factory docs"
+PR_BODY = (
+    "Mechanical path fixes reported by `factory/bin/brain check`.\n\n"
+    "Only scanned doc files are rewritten; the operator-curated"
+    " factory brain is never modified."
+)
+BRAIN_REL = brain_policy.BRAIN_PATH.as_posix()
+TOKEN_RE = re.compile(r"`([^`\n]+)`")
+TOKEN_SHAPE = re.compile(r"^[\w./-]+$")
+EXCLUDED_DIRS = {".git", ".worktrees", "__pycache__"}
+EXCLUDED_PATHS = {Path("factory") / "jobs"}
+MATCH_CUTOFF = 0.8
+
+
+def scan_targets(repo):
+    """The doc files the freshness scan reads; missing files are skipped."""
+    targets = [Path(repo) / "AGENTS.md"]
+    agents = Path(repo) / ".kimchi" / "agents"
+    if agents.is_dir():
+        targets.extend(sorted(agents.glob("*.md")))
+    targets.append(Path(repo) / ".kimchi" / "skills" / "factory" / "SKILL.md")
+    return [target for target in targets if target.is_file()]
+
+
+def is_stale(repo, token):
+    """A path-like backticked span whose head exists but whose path doesn't."""
+    if not TOKEN_SHAPE.match(token) or "/" not in token:
+        return False
+    if any(mark in token for mark in "<>*") or token.startswith("/"):
+        return False
+    head, full = Path(token.split("/", 1)[0]), Path(token)
+    return (repo / head).exists() and not (repo / full).exists()
+
+
+def stale_findings(repo, targets):
+    """(relative path, line, token) for every stale reference, scan order."""
+    findings = []
+    for target in targets:
+        rel = target.relative_to(repo).as_posix()
+        for lineno, line in enumerate(target.read_text().splitlines(), 1):
+            for token in TOKEN_RE.findall(line):
+                if is_stale(repo, token):
+                    findings.append((rel, lineno, token))
+    return findings
+
+
+def repo_paths(repo):
+    """Every existing file path, as POSIX relative strings."""
+    paths = []
+    for root, dirs, files in os.walk(repo):
+        rel_root = Path(root).relative_to(repo)
+        dirs[:] = sorted(
+            name for name in dirs
+            if name not in EXCLUDED_DIRS and rel_root / name not in EXCLUDED_PATHS
+        )
+        paths.extend((rel_root / name).as_posix() for name in sorted(files))
+    return sorted(paths)
+
+
+def brain_line(repo):
+    """The operator brain's status line and whether it is over cap."""
+    try:
+        count = len((Path(repo) / brain_policy.BRAIN_PATH).read_text().splitlines())
+    except (OSError, UnicodeError):
+        return f"{BRAIN_REL}: missing", False
+    over = count > brain_policy.MAX_LINES
+    return f"{BRAIN_REL}: {count}/{brain_policy.MAX_LINES} lines", over
+
+
+def check(repo):
+    try:
+        findings = stale_findings(repo, scan_targets(repo))
+    except (OSError, UnicodeError) as exc:
+        print(f"brain: {exc}", file=sys.stderr)
+        return 2
+    for rel, lineno, token in sorted(findings):
+        print(f"{rel}:{lineno}: stale reference `{token}`")
+    line, over = brain_line(repo)
+    print(line)
+    return 1 if findings or over else 0
+
+
+def open_pull_request(repo, files):
+    """Create the freshness branch, commit the fixes, push, open a draft PR."""
+    try:
+        base = json.loads((repo / "factory" / "config.json").read_text())["base_branch"]
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"brain: can't read base branch: {exc}", file=sys.stderr)
+        return 2
+    steps = [
+        ["git", "checkout", "-b", BRANCH],
+        ["git", "add", *files],
+        ["git", "commit", "-m", COMMIT_MESSAGE],
+        ["git", "push", "-u", "origin", BRANCH],
+        ["gh", "pr", "create", "--draft", "--base", base,
+         "--title", PR_TITLE, "--body", PR_BODY],
+    ]
+    for call in steps:
+        res = subprocess.run(call, cwd=repo, capture_output=True, text=True)
+        if res.returncode != 0:
+            print(f"brain: `{' '.join(call[:2])}` failed: {res.stderr.strip()}",
+                  file=sys.stderr)
+            return 2
+    print(f"opened draft PR from {BRANCH} against {base}")
+    return 0
+
+
+def apply(repo, open_pr=False):
+    try:
+        targets = scan_targets(repo)
+        findings = stale_findings(repo, targets)
+        if open_pr:
+            exists = subprocess.run(
+                ["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{BRANCH}"],
+                cwd=repo, capture_output=True, text=True,
+            )
+            if exists.returncode == 0:
+                print(f"brain: branch {BRANCH} already exists", file=sys.stderr)
+                return 2
+        candidates = repo_paths(repo)
+        for target in targets:  # read errors are IO errors
+            target.read_text()
+    except (OSError, UnicodeError) as exc:
+        print(f"brain: {exc}", file=sys.stderr)
+        return 2
+
+    fixes, leftovers = {}, []
+    for rel, lineno, token in sorted(findings):
+        matches = difflib.get_close_matches(
+            token, candidates, n=len(candidates), cutoff=MATCH_CUTOFF
+        )
+        if len(matches) == 1:
+            fixes.setdefault(rel, []).append((token, matches[0]))
+        elif matches:
+            leftovers.append((rel, lineno, token, "ambiguous: " + ", ".join(matches)))
+        else:
+            leftovers.append((rel, lineno, token, "no close match"))
+
+    applied = 0
+    for rel in sorted(fixes):
+        path = repo / rel
+        if rel == BRAIN_REL:  # the brain is never rewritten by this command
+            continue
+        text = path.read_text()
+        for token, match in sorted(set(fixes[rel])):
+            text = text.replace(f"`{token}`", f"`{match}`")
+            print(f"{rel}: `{token}` -> `{match}`")
+            applied += 1
+        path.write_text(text)
+    if not applied:
+        print("nothing to apply")
+    for rel, lineno, token, reason in leftovers:
+        print(f"{rel}:{lineno}: `{token}` left untouched: {reason}")
+    if open_pr:
+        return open_pull_request(repo, sorted(fixes))
+    return 0
+
+
+def main(argv=None, repo=REPO):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command")
+    sub.add_parser("check", help="report stale references and brain size (default)")
+    apply_parser = sub.add_parser("apply", help="rewrite unique stale references")
+    apply_parser.add_argument("--open-pr", action="store_true",
+                              help="also create the branch, commit, push and open a draft PR")
+    args = parser.parse_args(argv)
+    return apply(Path(repo).resolve(), args.open_pr) if args.command == "apply" \
+        else check(Path(repo).resolve())
+
+
+if __name__ == "__main__":
+    sys.exit(main())

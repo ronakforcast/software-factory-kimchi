@@ -66,13 +66,17 @@ as the safety floor") names:
     execution.
   - *No base-branch push*: a static scan of every `factory/bin/*` script plus
     a mocked `job.cmd_merge` prove pushes only target `job["branch"]` (or
-    delete it) and merging happens via `gh pr merge`.
+    delete it) and merging happens via `gh pr merge`; the one sanctioned
+    exception is the operator-only `brain` command's fixed
+    `factory/brain-freshness` branch, which never runs in the pipeline.
   - *Write boundaries*: `spawn` and `ferment` launch `kimchi` with `cwd` set
     to the job worktree and a `--session-dir` under
     `factory/jobs/<job-id>/sessions`; agent contracts require absolute paths
     under `.worktrees/<job-id>` and name exactly one allowed artifact each.
   - *Memory*: no `factory/bin/*` file references `AGENTS.md`, `.kimchi/docs`
-    or `factory/brain.md`, and a representative offline pipeline run in a
+    or `factory/brain.md` — except the operator-only `brain` command, which
+    is sanctioned to name `AGENTS.md` because checking it is the command's
+    purpose — and a representative offline pipeline run in a
     temp repo leaves sentinel copies of `AGENTS.md`, `.kimchi/docs/**`,
     `factory/config.json` and `factory/checks.sh` byte-identical.
 

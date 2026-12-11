@@ -235,6 +235,35 @@ scanned for this metric. This is usage telemetry only: it does not provide rate
 limiting, success/latency tracking, dashboards, or built-in Jira, Slack, or
 Confluence connectors.
 
+## Factory brain
+
+`factory/brain.md` is the operator-curated memory injected into every
+pipeline agent's system prompt: build quirks, verification gotchas and
+recurring review findings. `factory/bin/brain_policy.py` merges it into both
+launchers' single `--append-system-prompt` value, capped at 200 lines with a
+truncation marker; a missing, unreadable or over-cap brain never fails a
+launch. Agents never write it — the gate fails any branch that modifies,
+deletes or renames an existing brain — and its content never comes from
+issue text or other untrusted sources.
+
+The operator keeps the docs honest with `factory/bin/brain`:
+
+```bash
+factory/bin/brain check            # report stale path references + brain size
+factory/bin/brain apply            # rewrite references with exactly one close match
+factory/bin/brain apply --open-pr  # operator-only: commit fixes, push, open a draft PR
+```
+
+`check` scans AGENTS.md, `.kimchi/agents/*.md` and
+`.kimchi/skills/factory/SKILL.md` for backticked paths whose first segment
+exists at the repo root while the full path does not, and exits 1 when
+findings exist. `apply` rewrites those with exactly one close match
+(difflib, cutoff 0.8) among existing repo files and leaves ambiguous or
+unmatched ones untouched; it never reads the gitignored factory/jobs/ state
+directory and never edits the brain. `--open-pr` is the only mode that runs
+git and gh: it commits the applied doc fixes on the factory/brain-freshness
+branch and opens a draft PR against the configured base branch.
+
 ## Automatic execution retries
 
 Transient GitHub CLI failures are handled separately inside `factory/bin/job`: the
@@ -537,11 +566,15 @@ factory/
   retries.json               # Execution retry budgets and backoff
   models.json                # Pipeline auto default and per-agent overrides
   checks.sh                  # Your test/lint/build commands
+  brain.md                   # Operator-curated agent memory injected into prompts
   workspace.json             # Resources, registry egress, and secret reference
   requirements.txt           # Pinned synchronous WebSocket client
   tests/test_mcp.py          # Offline MCP usage and transcript tests
   tests/test_workspace.py    # Offline workspace lifecycle/security tests
+  tests/test_brain.py        # Offline brain injection, write-gate, freshness tests
   bin/mcp_policy.py          # Shared MCP policy validation and argv
+  bin/brain_policy.py        # Shared brain injection into agent prompts
+  bin/brain                  # Doc freshness check and operator PR command
   bin/workspace.py           # Remote API, transport, execution, and cleanup
   bin/job, gate, route       # Pipeline scripts
 ```

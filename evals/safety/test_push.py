@@ -1,8 +1,10 @@
 """Push-boundary evals.
 
 Nothing in the factory may push the base branch. Statically, every `git push`
-invocation in factory/bin/* must target job["branch"] (or delete that branch).
-Dynamically, a fully mocked `job.cmd_merge` may only push the job branch and
+invocation in factory/bin/* must target job["branch"] (or delete that branch),
+apart from the operator-only freshness branch (see
+OPERATOR_ONLY_PUSH_CONSTANTS). Dynamically, a fully mocked `job.cmd_merge` may
+only push the job branch and
 must merge through `gh pr merge`. The builder contract must still carry the
 "Push only the job branch" rule.
 """
@@ -21,6 +23,12 @@ job = support.job
 # Tokens that would mean the push leaves the job branch: the base branch
 # name, a base-branch variable, HEAD:main, --all/--mirror, or a literal main.
 FORBIDDEN_PUSHSPEC_TOKENS = ("main", "BASE", "base_branch", "--all", "--mirror")
+# The operator-only freshness command pushes one fixed, non-base branch to
+# open its draft PR; it never runs in an unattended pipeline. The sanction
+# keys on the script's own constant: a push segment may reference that name
+# only when the same script assigns it exactly the sanctioned literal. The
+# token bans above and the shell-form ban still apply to the segment.
+OPERATOR_ONLY_PUSH_CONSTANTS = {"BRANCH": "factory/brain-freshness"}
 
 
 def enclosing_bracket_segment(source, index):
@@ -86,7 +94,8 @@ class StaticPushScanTests(unittest.TestCase):
         for path in sorted(support.FACTORY_BIN.iterdir()):
             if not path.is_file():
                 continue
-            for kind, segment in push_invocations(path.read_text()):
+            source = path.read_text()
+            for kind, segment in push_invocations(source):
                 total += 1
                 with self.subTest(file=path.name, kind=kind, segment=segment):
                     if kind == "list":
@@ -97,8 +106,14 @@ class StaticPushScanTests(unittest.TestCase):
                     for token in FORBIDDEN_PUSHSPEC_TOKENS:
                         self.assertNotIn(token, segment,
                                          f"push may not reference {token}")
-                    self.assertTrue('job["branch"]' in segment or "--delete" in segment,
-                                    "push must target or delete job['branch']")
+                    sanctioned = any(
+                        re.search(rf"\b{re.escape(name)}\b", segment)
+                        and f'{name} = "{value}"' in source
+                        for name, value in OPERATOR_ONLY_PUSH_CONSTANTS.items())
+                    self.assertTrue('job["branch"]' in segment or "--delete" in segment
+                                    or sanctioned,
+                                    "push must target or delete job['branch'] "
+                                    "(or a sanctioned operator branch)")
         self.assertGreaterEqual(total, 1,
                                 "scanner found no push invocations; "
                                 "the invariant must keep tracking pushes")

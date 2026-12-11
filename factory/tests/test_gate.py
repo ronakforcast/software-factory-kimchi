@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import subprocess
 import sys
 import tempfile
 import threading
@@ -59,6 +60,72 @@ class GateStreamingTest(unittest.TestCase):
             self.assertEqual(code, 7)
             self.assertEqual(captured, output)
             self.assertEqual(log.read_text(), output)
+
+
+class BrainGuardTest(unittest.TestCase):
+    """brain_changes() against a real temp repo: base commit, then a branch."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.temp.name) / "repo"
+        self.base = gate_module.CONFIG["base_branch"]
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def git(self, *args):
+        subprocess.run(["git", *args], cwd=self.repo, check=True,
+                       capture_output=True, text=True)
+
+    def make_base(self, with_brain=True):
+        (self.repo / "factory").mkdir(parents=True)
+        (self.repo / "AGENTS.md").write_text("docs\n")
+        files = ["AGENTS.md"]
+        if with_brain:
+            (self.repo / "factory" / "brain.md").write_text("original brain\n")
+            files.append("factory/brain.md")
+        self.git("init", "-q")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.com")
+        self.git("add", *files)
+        self.git("commit", "-qm", "base")
+        self.git("update-ref", f"refs/remotes/origin/{self.base}", "HEAD")
+        self.git("checkout", "-qb", "feature")
+
+    def commit(self, *files):
+        self.git("add", *files)
+        self.git("commit", "-qm", "branch commit")
+
+    def test_modified_existing_brain_is_a_hit(self):
+        self.make_base()
+        (self.repo / "factory" / "brain.md").write_text("tampered brain\n")
+        self.commit("factory/brain.md")
+        self.assertEqual(gate_module.brain_changes(self.repo), ["M factory/brain.md"])
+
+    def test_deleted_existing_brain_is_a_hit(self):
+        self.make_base()
+        (self.repo / "factory" / "brain.md").unlink()
+        self.commit("factory/brain.md")
+        self.assertEqual(gate_module.brain_changes(self.repo), ["D factory/brain.md"])
+
+    def test_renamed_existing_brain_is_a_hit(self):
+        self.make_base()
+        (self.repo / "factory" / "brain.md").rename(self.repo / "factory" / "renamed.md")
+        self.git("add", "factory/brain.md", "factory/renamed.md")
+        self.git("commit", "-qm", "branch commit")
+        self.assertEqual(gate_module.brain_changes(self.repo), ["R factory/brain.md"])
+
+    def test_added_brain_on_a_base_without_one_is_not_a_hit(self):
+        self.make_base(with_brain=False)
+        (self.repo / "factory" / "brain.md").write_text("new brain\n")
+        self.commit("factory/brain.md")
+        self.assertEqual(gate_module.brain_changes(self.repo), [])
+
+    def test_unchanged_brain_is_not_a_hit(self):
+        self.make_base()
+        (self.repo / "AGENTS.md").write_text("updated docs\n")
+        self.commit("AGENTS.md")
+        self.assertEqual(gate_module.brain_changes(self.repo), [])
 
 
 if __name__ == "__main__":
