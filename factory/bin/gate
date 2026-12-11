@@ -5,15 +5,18 @@ Usage:
   gate <job-id>            write round-N/checks.md; exit 0 on PASS, 1 on FAIL
   gate <job-id> --merge    same, as round-N/merge-checks.md (job merge runs it)
 
-The gate reconstructs the job's exact tree in an isolated Kimchi Remote
-Workspace and runs the main checkout's factory/checks.sh there, so a branch
-can't change the checks it is judged by. It also fails when the branch modifies
-or deletes a file matching config.json `protected_paths` (fnmatch patterns,
-where `*` also matches `/`). Adding new files is fine.
+The gate runs the main checkout's factory/checks.sh, so a branch can't change
+the checks it is judged by. When Kimchi Remote Workspace credentials are
+configured (KIMCHI_API_KEY, KIMCHI_ORG_ID, KIMCHI_GITHUB_TOKEN_SECRET_ID) the
+checks run in an isolated workspace; otherwise they run locally in the job's
+worktree. It also fails when the branch modifies or deletes a file matching
+config.json `protected_paths` (fnmatch patterns, where `*` also matches `/`).
+Adding new files is fine.
 """
 
 import fnmatch
 import json
+import os
 import subprocess
 import sys
 import time
@@ -54,9 +57,21 @@ def protected_changes(worktree):
     return hits
 
 
+def remote_configured():
+    return all(os.environ.get(name) for name in
+               ("KIMCHI_API_KEY", "KIMCHI_ORG_ID", "KIMCHI_GITHUB_TOKEN_SECRET_ID"))
+
+
 def run_checks(worktree, log_path, job_id="unknown"):
-    """Stream remote output to a fresh log while retaining the full result."""
+    """Run checks remotely when configured, else locally; return code, output, seconds."""
     start = time.monotonic()
+    if not remote_configured():
+        with log_path.open("w") as log:
+            res = subprocess.run(["bash", str(CHECKS)], cwd=worktree,
+                                 capture_output=True, text=True)
+            output = res.stdout + res.stderr
+            log.write(output)
+        return res.returncode, output, int(time.monotonic() - start)
     streamed = []
     with log_path.open("w") as log:
         def write(output):
@@ -90,11 +105,13 @@ def gate(job_id, merge):
     code, log, seconds = run_checks(worktree, round_dir / f"{name}.log", job_id)
     verdict = "PASS" if code == 0 and not protected else "FAIL"
     tail = "\n".join(log.rstrip().splitlines()[-TAIL:])
+    execution = ("Kimchi Remote Workspace" if remote_configured()
+                 else "local worktree (remote credentials not configured)")
     summary = [
         f"checks.sh {'passed' if code == 0 else f'failed with exit {code}'} in {seconds}s",
         f"Protected paths: {'changed: ' + ', '.join(protected) if protected else 'none changed'}",
         f"Commit {commit[:7]}" + (", synced with the latest main before merging" if merge else ""),
-        "Execution: Kimchi Remote Workspace (remote only)",
+        f"Execution: {execution}",
         f"Workspace: {workspace.last_run.get('workspace_id', 'not created')}",
         f"Deletion: {workspace.last_run.get('deletion', 'not attempted')}",
     ]
