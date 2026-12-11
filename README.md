@@ -18,6 +18,11 @@ GitHub Issue (labeled "factory")
    └────────┘
        │
        ▼
+   ┌──────────────┐  auto, read-only (plan mode)
+   │ Investigate  │────────────→ investigation.md; NO-CHANGE ends the job,
+   └──────────────┘              NEEDS-INFO parks it; CONTINUE goes to spec
+       │
+       ▼
    ┌────────┐  auto
    │  Spec  │────────────→ spec.md
    └────────┘
@@ -46,7 +51,8 @@ GitHub Issue (labeled "factory")
    Merged PR ✓
 ```
 
-Intake, spec writing, building and approval default to Kimchi's `auto` model.
+Intake, investigation, spec writing, building and approval default to Kimchi's
+`auto` model.
 `factory/models.json` holds that default and an `overrides` map keyed by agent
 name for pinning a complete model ID. Reviewer selection and baseline models
 still come from risk and surfaces in `factory/config.json`; per-reviewer
@@ -580,6 +586,7 @@ The GitHub Action needs a token with `project` scope:
 | Agent | Model source | Purpose |
 |-------|--------------|---------|
 | Intake | `auto` (`models.json` default) | Reasoning, scope decisions |
+| Investigator | `auto` (`models.json` default) | Read-only claim verification before spec |
 | Spec Writer | `auto` (`models.json` default) | Architecture, planning |
 | Builder | `auto` (`models.json` default) | Implementation |
 | Code Reviewer | `config.json` risk default | Fast code review |
@@ -611,7 +618,7 @@ opt-in mode. The evals are intentionally not part of `factory/checks.sh`.
 ```
 .kimchi/
   skills/factory/SKILL.md    # Orchestrator
-  agents/                    # Agent definitions
+  agents/                    # Agent definitions, including investigator.md (read-only)
 .github/workflows/
   factory-board.yml          # Auto-sync to GitHub Projects
   evals.yml                  # Offline agent-behavior evals on push/PR

@@ -25,6 +25,7 @@ intake (auto)      → ACCEPT (scope possibly changed) | NEEDS-INFO | REJECT, po
 route (script)     → reviewers/models via config.json + models.json; optional strict size/execution classifier
                      (post-build, `route paths` applies optional path_reviewers glob rules)
 worktree           → factory/<job-id> from origin/<base>
+investigator (auto)→ read-only investigation.md; NO-CHANGE ends the job, NEEDS-INFO parks it
 spec-writer (auto) → spec.md
 builder (auto)     → ordinary Agent, or high-complexity Ferment one-shot
                      commits; generates the initial draft body and refreshes it every round
@@ -40,8 +41,9 @@ build → gate → review pass. `factory/bin/job advance` sends the job to
 retries in `factory/retries.json` are a separate budget and never consume a
 build round.
 
-`factory/models.json` defaults intake, spec-writer, builder and approver to
-`auto`; its `overrides` map accepts complete model IDs by agent name. Reviewer
+`factory/models.json` defaults intake, investigator, spec-writer, builder and
+approver to `auto`; its `overrides` map accepts complete model IDs by agent
+name. Reviewer
 inclusion and baseline models remain driven by risk and surfaces in
 `factory/config.json`, with optional per-reviewer overrides in `models.json`.
 
@@ -70,6 +72,7 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/jobs/<job-id>/sessions/         controlled Kimchi JSONL transcripts for every agent
 <repo>/factory/jobs/<job-id>/issue.md          the issue, quoted as data
 <repo>/factory/jobs/<job-id>/intake.md         intake's decision, scope, risk, surfaces
+<repo>/factory/jobs/<job-id>/investigation.md  the investigator's report; archived as investigation-<k>.md on re-entry
 <repo>/factory/jobs/<job-id>/spec.md
 <repo>/factory/jobs/<job-id>/build.md
 <repo>/factory/jobs/<job-id>/round-<N>/checks.md        the gate's verdict for round N
@@ -198,7 +201,11 @@ factory/bin/spawn <agent> <job-id> --model <model> < <prompt-file>
 `spawn` reads `.kimchi/agents/<agent>.md` as the appended system prompt, passes
 the prompt as literal argv to `kimchi -p`, uses the job's absolute
 `--session-dir <repo>/factory/jobs/<job-id>/sessions`, sets
-`KIMCHI_PERMISSIONS=auto`, and syncs the job after the session exits. It runs
+`KIMCHI_PERMISSIONS=auto`, and syncs the job after the session exits. The
+exception is the investigator: spawn enforces its read-only boundary with
+`KIMCHI_PERMISSIONS=plan`, `--plan --no-approve` (plan mode; no repo can
+escalate its own permissions) and `--deny-tool web_fetch,web_search`, instead
+of `--approve`. It runs
 in the job worktree by default; pass `--cwd <repo>` for intake. The Ferment
 launcher supplies the same session option itself. When the separate
 `factory/mcp.json` policy is enabled, both launchers also append exactly one
@@ -206,11 +213,11 @@ launcher supplies the same session option itself. When the separate
 Create the sessions directory first when resuming a pre-sessions job. Never ask
 agents to write progress files.
 
-For every new intake, spec-writer, builder and approver launch, run
-`factory/bin/route model <agent>` and pass its output as `--model`. This
+For every new intake, investigator, spec-writer, builder and approver launch,
+run `factory/bin/route model <agent>` and pass its output as `--model`. This
 includes initial launches, retries, and replacement launches when resuming a
 job. `auto` is a valid explicit model value; the committed default routes
-those four stages through it.
+those five stages through it.
 
 For reviewers, pass `--model` from the saved `job.json` `agents.reviewers` map,
 using the full Kimchi model identifier (e.g. `kimchi-dev/glm-5.3-flash`). Keep
@@ -364,7 +371,7 @@ short line per transition, e.g. `004-dark-mode #12: gate PASS → reviewing (cod
 malformed `intake.md`, use **Handling execution failures** with stage `intake`.
 When it returns a valid decision, read it:
 
-- `ACCEPT`: run `factory/bin/route <id>`, then `factory/bin/job advance <id> spec`
+- `ACCEPT`: run `factory/bin/route <id>`, then `factory/bin/job advance <id> investigate`
   (it comments on the issue and creates the worktree). The same route command keeps reviewer
   selection and, only when `execution_routing.enabled` is true, invokes the configured cheap
   classifier read-only with the issue title/body and intake scope as untrusted data. Require
@@ -374,10 +381,35 @@ When it returns a valid decision, read it:
   with a saved reason. Malformed output, launch/timeout/configuration errors are non-fatal.
   The hint never changes build mode: high intake complexity alone selects local Ferment.
   Routing settings live in `factory/execution-routing.json`, not protected `factory/config.json`.
-  Summary and both board card layouts show the saved transition and fallback. Go to **spec**.
+  Summary and both board card layouts show the saved transition and fallback. Go to
+  **investigate**.
 - `NEEDS-INFO`: `factory/bin/job advance <id> needs-info`. The job parks until
   the author replies.
 - `REJECT`: `factory/bin/job advance <id> rejected`.
+
+**investigate.** Spawn `investigator` with `factory/bin/spawn investigator <id>
+--model <model>` and `<header>`. The launcher itself restricts the session to
+plan mode (`--plan --no-approve --deny-tool web_fetch,web_search`,
+`KIMCHI_PERMISSIONS=plan`), so the investigator can read, grep, list and run
+read-only checks but never edit, write, approve itself, or reach the network.
+On an agent failure or missing or malformed `investigation.md`, use **Handling
+execution failures** with stage `investigate`; never treat a missing or
+malformed report as a verdict. When it returns a valid report, read
+`investigation.md`'s first line and advance accordingly:
+
+- `OUTCOME: CONTINUE` (with non-empty draft acceptance criteria):
+  `factory/bin/job advance <id> spec` and go to **spec**.
+- `OUTCOME: NEEDS-INFO` (with non-empty questions): `factory/bin/job advance
+  <id> needs-info` posts the questions on the issue and labels it
+  `factory:needs-info`. The job parks through the existing author-reply flow.
+- `OUTCOME: NO-CHANGE` (with non-empty evidence): `factory/bin/job advance <id>
+  no-change` posts the evidence, removes the `factory` label and ends the job;
+  nothing is built and no PR is opened.
+
+Re-entering the stage (after a needs-info answer) archives the previous
+`investigation.md` as `investigation-<k>.md`; a stale report never validates a
+re-run. The spec-writer reads `investigation.md` when present as evidence, but
+intake's scope stays binding.
 
 **spec.** Launch `spec-writer` with `factory/bin/spawn spec-writer <id> --model <model>` and `<header>`. On an agent failure or missing
 `spec.md`, use the shared failure procedure with stage `spec`. When it returns
@@ -507,7 +539,7 @@ Read a valid `decision.md`'s first line:
   posts the decision on it and labels the issue `factory:needs-human`.
 
 A job is finished for this run when it reaches `merged`, `rejected`,
-`needs-info` or `needs-human`.
+`no-change`, `needs-info` or `needs-human`.
 
 A person can merge a job's PR by hand at any stage. `factory/bin/job queue`
 then moves the job to `merged`; stop any agents still running for it.
@@ -541,7 +573,8 @@ then moves the job to `merged`; stop any agents still running for it.
    questions waiting on authors.
 
 **Resuming.** State lives in files, so a new session picks up where a dead one
-stopped. For a `resume` job, run its stage's step again: `intake` and `spec`
+stopped. For a `resume` job, run its stage's step again: `intake`,
+`investigate` and `spec`
 launch a new session; `build` resumes its selected path: an ordinary builder is
 told it is resuming (it reads `build.md` and `git log`), while high complexity
 runs `factory/bin/ferment <id> --resume` to attach the saved nonterminal UUID;
@@ -576,7 +609,7 @@ new feature, ask.
   you may read a file in full when the answer is in it.
 - **What needs them**: run `factory/bin/job queue`. For each `wait` line, say
   what the job is waiting for: the question in `decision.md` for `needs-human`,
-  the question in `intake.md` for `needs-info`.
+  the question in `intake.md` or `investigation.md` for `needs-info`.
 - **Feedback on a `needs-human` job**: pass their words verbatim on stdin:
 
   ```bash
