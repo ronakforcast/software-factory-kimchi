@@ -150,17 +150,17 @@ class ConfigurationTests(unittest.TestCase):
         config = workspace.load_config(ROOT / "factory/workspace.json", ENV)
         self.assertTrue(config["spec"]["egressPolicy"]["denyByDefault"])
         self.assertEqual(config["spec"]["egressPolicy"]["allowed"], workspace.REQUIRED_REGISTRIES)
-        self.assertEqual(
-            config["spec"]["secretMappings"]["GITHUB_TOKEN"],
-            "${KIMCHI_GITHUB_TOKEN_SECRET_ID}",
-        )
+        self.assertNotIn("secretMappings", config["spec"])
 
     def test_missing_credentials_fail_closed(self):
-        for name in ENV:
+        for name in ("KIMCHI_API_KEY", "KIMCHI_ORG_ID"):
             env = dict(ENV)
             del env[name]
             with self.subTest(name=name), self.assertRaisesRegex(workspace.WorkspaceError, name):
                 workspace.load_config(ROOT / "factory/workspace.json", env)
+        env = dict(ENV)
+        del env[workspace.SECRET_NAME]
+        self.assertNotIn("secretMappings", workspace.load_config(ROOT / "factory/workspace.json", env)["spec"])
 
     def test_malformed_and_insecure_configuration_rejected(self):
         original = json.loads((ROOT / "factory/workspace.json").read_text())
@@ -175,8 +175,11 @@ class ConfigurationTests(unittest.TestCase):
         missing_registry["spec"]["egressPolicy"]["allowed"].pop()
         cases.append(missing_registry)
         literal = copy.deepcopy(original)
-        literal["spec"]["secretMappings"]["GITHUB_TOKEN"] = "not-a-placeholder"
+        literal["spec"]["secretMappings"] = {"GITHUB_TOKEN": "not-a-placeholder"}
         cases.append(literal)
+        non_object = copy.deepcopy(original)
+        non_object["spec"]["secretMappings"] = ["GITHUB_TOKEN"]
+        cases.append(non_object)
         resource = copy.deepcopy(original)
         resource["spec"]["resources"]["cpu"] = "-1"
         cases.append(resource)
@@ -188,12 +191,20 @@ class ConfigurationTests(unittest.TestCase):
     def test_placeholder_resolution_uses_secret_id_not_host_github_token(self):
         client = workspace.ApiClient(ENV["KIMCHI_API_KEY"], ENV["KIMCHI_ORG_ID"])
         config = workspace.load_config(ROOT / "factory/workspace.json", ENV)
+        config["spec"]["secretMappings"] = {"GITHUB_TOKEN": "${KIMCHI_GITHUB_TOKEN_SECRET_ID}"}
         with mock.patch.object(client, "request", return_value={"id": "workspace-123"}) as request:
             client.create_workspace(config, "job-7", COMMIT, "0", ENV[workspace.SECRET_NAME])
         body = request.call_args.args[2]
         self.assertEqual(body["spec"]["secretMappings"], {"GITHUB_TOKEN": ENV[workspace.SECRET_NAME]})
         self.assertNotIn("KIMCHI_API_KEY", json.dumps(body))
         self.assertNotIn("templateName", body)
+
+    def test_no_secret_mappings_when_absent(self):
+        client = workspace.ApiClient(ENV["KIMCHI_API_KEY"], ENV["KIMCHI_ORG_ID"])
+        config = workspace.load_config(ROOT / "factory/workspace.json", ENV)
+        with mock.patch.object(client, "request", return_value={"id": "workspace-123"}) as request:
+            client.create_workspace(config, "job-7", COMMIT, "0", None)
+        self.assertNotIn("secretMappings", request.call_args.args[2]["spec"])
 
 
 class TemplateTests(unittest.TestCase):
