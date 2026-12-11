@@ -523,7 +523,13 @@ factory/
   bin/gate                    reconstructs the job tree remotely → round-N/checks.md
   bin/route                   reviewers plus optional size/execution classification
   bin/reviewer_routing.py     glob rules, path selection and routing reasons (no state writes)
+  bin/benchmark               replay completed jobs with candidate model pairs
   bin/self-improve            aggregates failing scores into one improvement PR
+  rubrics/review-quality.json benchmark judge rubric (outside scorers/ on purpose)
+  tests/test_mcp.py           offline MCP usage and transcript tests
+  tests/test_workspace.py     offline workspace lifecycle and security tests
+  tests/test_brain.py         offline brain injection, write-gate, and freshness tests
+  tests/test_benchmark.py     offline benchmark replay tests (every session mocked)
   dashboard.html              the board
   repos.json                 optional read-only registry of local checkouts
 ```
@@ -601,6 +607,42 @@ reduce correlated errors between what a builder writes and what its review
 can catch; this is design intent, not an enforced guarantee — `auto`, the
 configured baselines and overrides keep their current meanings, and no
 routing rule checks that the chosen families actually differ.
+
+### Benchmark replay
+
+`factory/bin/benchmark` replays completed jobs with candidate
+builder/reviewer model pairs so a human can set `factory/models.json` from
+data instead of guesswork. Review replay (default) runs one blind reviewer
+session per (job, pair) over the job's spec acceptance criteria, committed
+diff and gate output — never the original reviews, `build.md` or
+`scores.json` — using the same launch shape as `factory/bin/spawn`.
+Builder replay (`--mode builder`) re-runs the builder on an isolated scratch
+worktree and grades `factory/checks.sh`; it is hard-capped by `--max-builds`.
+
+```bash
+# Plan first — prints selected jobs, pairs, session count and skips; spends nothing:
+python3 factory/bin/benchmark --dry-run --pairs kimchi-dev/glm-5.3,kimchi-dev/glm-5.3-flash
+
+# Replay the 3 most recent terminal jobs, review mode, with judge scoring:
+python3 factory/bin/benchmark --pairs kimchi-dev/glm-5.3,kimchi-dev/glm-5.3-flash --judge
+
+# Explicit jobs, a different recorded reviewer, and a longer per-session timeout:
+python3 factory/bin/benchmark --jobs 030-add-llm-as-a --reviewer security \
+  --timeout 3600 --pairs kimchi-dev/glm-5.3,kimchi-dev/glm-5.3-flash
+```
+
+Results land in the gitignored `factory/benchmark/` (`report.json` plus a
+human-readable `summary.md`): per-run verdict agreement, per-criterion
+agreement, tokens, cost (the same price math `factory/bin/job` uses) and
+latency, plus per-pair aggregates. Sessions run sequentially with a
+per-session timeout; unreplayable jobs are skipped with recorded reasons.
+Everything transcript-derived that reaches the report is redacted and
+length-bounded, and judge transcripts stay under the output directory.
+
+Safety: the harness reads job state read-only, writes nothing under
+`factory/jobs/`, and never writes `factory/models.json` — a human applies the
+winning pair by editing it. Real model runs happen only when an operator
+invokes the command; tests mock every Kimchi session.
 
 ### Teleporting long builds
 

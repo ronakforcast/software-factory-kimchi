@@ -468,6 +468,49 @@ Run the complete offline coverage, including workflow wiring, with:
 python3 -m unittest discover -s factory/tests -p 'test_rollback.py' -v
 ```
 
+## Benchmark replay
+
+Before changing `factory/models.json`, measure the candidates.
+`factory/bin/benchmark` replays completed jobs with candidate
+builder/reviewer model pairs and scores verdict agreement, judge-rated review
+quality, cost and latency:
+
+```bash
+# Plan first — prints selected jobs, pairs, session count and skips; spends nothing:
+python3 factory/bin/benchmark --dry-run --pairs kimchi-dev/glm-5.3,kimchi-dev/glm-5.3-flash
+
+# Replay the 3 most recent terminal jobs (default), review mode, with judge scoring:
+python3 factory/bin/benchmark --pairs kimchi-dev/glm-5.3,kimchi-dev/glm-5.3-flash --judge
+
+# Opt-in builder replay on isolated scratch worktrees, capped at 2 builds:
+python3 factory/bin/benchmark --mode builder --max-builds 2 \
+  --pairs kimchi-dev/glm-5.3,kimchi-dev/glm-5.3-flash
+```
+
+Review replay is blind: each replayed reviewer sees only the job's spec
+acceptance criteria, the committed diff and the gate output, framed as quoted
+data — never the original reviews, `build.md` or `scores.json` — and runs
+with the same launch shape as `factory/bin/spawn`. Unreplayable jobs (no
+local diff, missing spec) are skipped with recorded reasons. Per-run metrics
+record verdict and per-criterion agreement against the job's recorded
+outcome, tokens and cost (the same price math `factory/bin/job` uses), and
+latency from transcript timestamps. With `--judge`, each replayed review is
+graded by the LLM-as-judge rubric `factory/rubrics/review-quality.json`
+(override with `--rubric`, judge model with `--judge-model`).
+
+Results go to the gitignored `factory/benchmark/report.json` and
+`summary.md`; everything transcript-derived in them is redacted and
+length-bounded.
+
+**Safety: the benchmark never writes `factory/models.json`.** It reads job
+state read-only, writes nothing under `factory/jobs/` (replay transcripts
+live only under the gitignored output dir, so job cost accounting and
+`job score` digests stay untouched), and the job's own branches, worktrees
+and PRs are never touched. A human applies the winning pair by editing
+`factory/models.json`. Real model runs happen only when an operator invokes
+the command — nothing in the pipeline or CI triggers it, and the tests mock
+every Kimchi session.
+
 ## Quick Start
 
 ```bash
