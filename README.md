@@ -57,7 +57,12 @@ Intake, investigation, spec writing, building and approval default to Kimchi's
 `factory/models.json` holds that default and an `overrides` map keyed by agent
 name for pinning a complete model ID. Reviewer selection and baseline models
 still come from risk and surfaces in `factory/config.json`; per-reviewer
-entries in `models.json` optionally override those baselines.
+entries in `models.json` optionally override those baselines. Builder and
+reviewer model families are intentionally different to reduce correlated
+errors — a reviewer that shares the builder's blind spots is less likely to
+catch them. This is design intent, not an enforced guarantee: `auto`,
+configured baselines and overrides keep their current meanings, and no
+routing rule checks that the chosen families actually differ.
 
 ## Automatic PR descriptions
 
@@ -613,6 +618,12 @@ python3 evals/run.py
 
 See `evals/README.md` for the failure taxonomy, the case inventory and the
 opt-in mode. The evals are intentionally not part of `factory/checks.sh`.
+
+Builder and reviewer model families are intentionally different to reduce
+correlated errors — the reviewer should not share the builder's blind spots.
+This is design intent, not an enforced guarantee: `auto`, the configured
+baselines and overrides keep their current meanings, and no routing rule
+checks that the selected families actually differ.
 
 ## File Structure
 

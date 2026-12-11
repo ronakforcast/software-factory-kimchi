@@ -460,7 +460,12 @@ build-round workflow.
 
 After a reviewer or approver exits successfully, `factory/bin/job verify`
 checks the exact first line of its current-round review or `decision.md`
-without changing state. A missing or malformed artifact gets one targeted
+without changing state. Reviews are written from independent inputs — the
+spec, the branch diff and the current round's gate output, never the builder's
+`build.md` — and every review carries a `## criteria_results` table with one
+PASS/FAIL evidence row per numbered spec acceptance criterion. Verification
+itself stays first-line-only, so legacy reviews without the table still
+verify. A missing or malformed artifact gets one targeted
 `job retry ... --artifact` resume with normal backoff and an independent
 persisted counter; crashes and tool failures keep the generic budgets above.
 A second artifact failure uses the controlled `needs-human` escalation,
@@ -472,7 +477,11 @@ complete model ID. The orchestrator resolves the five pipeline stages with
 `factory/bin/route model <agent>` on every new spawn. Reviewer inclusion and
 baseline models still come from risk and surfaces in `factory/config.json`;
 `models.json` can override a reviewer's baseline without changing reviewer
-selection.
+selection. Builder and reviewer model families are intentionally different to
+reduce correlated errors between what a builder writes and what its review
+can catch; this is design intent, not an enforced guarantee — `auto`, the
+configured baselines and overrides keep their current meanings, and no
+routing rule checks that the chosen families actually differ.
 
 ### Teleporting long builds
 
