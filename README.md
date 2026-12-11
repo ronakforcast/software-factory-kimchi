@@ -510,6 +510,74 @@ and PRs are never touched. A human applies the winning pair by editing
 `factory/models.json`. Real model runs happen only when an operator invokes
 the command — nothing in the pipeline or CI triggers it, and the tests mock
 every Kimchi session.
+## Post-merge security scan
+
+`factory/bin/post-merge-scan` scans a clean snapshot of the configured base
+branch (`origin/<base_branch>` from `factory/config.json`) for a small, fixed
+set of security and repository-policy problems, and keeps exactly one GitHub
+tracking issue for findings up to date. It is operator-invoked — **there is no
+scheduling wired in**; the operator runs and schedules it, same as
+`self-improve`.
+
+```bash
+# Manual run, from anywhere (defaults to this script's checkout):
+python3 factory/bin/post-merge-scan
+
+# Scan a different checkout and override the branch (always resolved as
+# origin/<branch>):
+python3 factory/bin/post-merge-scan --repo /path/to/repo --base main
+```
+
+```bash
+# cron — weeknights at 21:00, after a fetch so origin/main is current:
+0 21 * * 1-5 cd /path/to/repo && git fetch origin && python3 factory/bin/post-merge-scan >> /tmp/post-merge-scan.log 2>&1
+```
+
+Required permissions: an authenticated `gh` CLI with issue write on the target
+repository (`gh auth login`). The scan never fetches: it reads the local
+`origin/<base>` ref, so run `git fetch` first when you want the newest merged
+state; a missing ref fails visibly instead of silently scanning stale history.
+
+The three checks (all heuristic, all with false positives and negatives):
+
+- `secrets` — regex heuristics for likely credentials in tracked files:
+  GitHub tokens (`ghp_…`, `github_pat_…`), AWS access key ids (`AKIA…`),
+  Slack tokens (`xox…`), Google API keys (`AIza…`), and PEM private-key
+  blocks. Files larger than 5 MB are skipped.
+- `tracked-state` — tracked files under gitignored runtime paths
+  (`factory/jobs/`, `.worktrees/`, `factory/metrics.json`), tracked `.env`
+  files, and tracked `*.pem`/`*.key` files.
+- `workflow-risk` — line-based (no YAML parser in the standard library)
+  heuristics in `.github/workflows/*.yml` only: uses of `pull_request_target`
+  and `permissions: write-all` on a single line.
+
+The scan builds its snapshot read-only (`git rev-parse` + `git archive`
+extracted into a temporary directory, removed afterwards), never touches a job
+branch, the working tree or the index, and only ever runs read-only `git`
+subcommands — it never commits or pushes anything, including to the base
+branch.
+
+Findings are redacted and bounded: a finding line carries only the check id,
+repository-relative path, line number (when applicable) and a short fixed
+reason — never file contents or matched values. Finding lines are capped at
+200 characters (long paths are truncated) and at most 200 findings are listed
+per run.
+
+The tracking issue is found by its exact title, `[factory] Post-merge security
+scan findings`, plus the `<!-- factory:post-merge-scan -->` marker as the first
+body line — the only accepted identification, so the run never creates a
+second issue. Findings exist: the issue is created or updated in place. A scan
+comes back clean: the issue is updated to a clean state and closed, and a
+later run with findings reopens the same issue. A clean first run creates
+nothing.
+
+Failures are visible: any check, Git or `gh` error exits nonzero with a clear
+stderr message, prints whatever findings were collected locally, and never
+presents an incomplete scan as clean — partial data is never published.
+
+**These checks are not a security or compliance certification.** They are
+pattern matches; a clean result does not prove the absence of secrets or
+vulnerabilities.
 
 ## Quick Start
 

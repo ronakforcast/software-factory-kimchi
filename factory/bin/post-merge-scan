@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+"""Post-merge security scan of the configured base branch, with one tracking issue.
+
+Operator-invoked; nothing here schedules itself. It scans a clean snapshot of
+`origin/<base_branch>` (default branch from `factory/config.json`) — never a
+job branch, the working tree or the index — with three heuristic checks:
+
+  secrets        likely credentials in tracked files: GitHub tokens (`ghp_…`,
+                 `github_pat_…`), AWS access key ids (`AKIA…`), Slack tokens
+                 (`xox…`), Google API keys (`AIza…`), PEM private-key blocks
+  tracked-state  tracked files under gitignored runtime paths (`factory/jobs/`,
+                 `.worktrees/`, `factory/metrics.json`), tracked `.env` files
+                 and `*.pem`/`*.key` files
+  workflow-risk  `.github/workflows/*.yml` lines using `pull_request_target`
+                 or granting `permissions: write-all` (line-based; there is no
+                 YAML parser in the standard library)
+
+Findings are redacted and bounded: a finding line carries only the check id,
+repository-relative path, line number (when applicable) and a short fixed
+reason — never file contents, matched values or anything derived from them.
+
+When findings exist they are published to exactly one GitHub tracking issue,
+found by its exact title and a leading HTML-comment marker in the body. Later
+runs update that same issue in place, close it when a scan is clean, and
+reopen it when findings return. A clean first run creates nothing.
+
+Failure policy: any check, Git or `gh` error exits nonzero with a clear stderr
+message, prints whatever findings were collected locally, and never presents
+an incomplete scan as clean — partial data is never published. Only read-only
+`git` subcommands run; the command never commits or pushes anything, including
+to the base branch, and removes its temporary snapshot when done.
+
+These checks are heuristic pattern matches, not a security or compliance
+certification.
+
+Usage:
+  post-merge-scan [--repo <path>] [--base <branch>]
+
+Defaults resolve against the checkout containing this script, from any current
+directory — the same convention as `factory/bin/metrics`.
+"""
+
+import argparse
+import collections
+import contextlib
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+DEFAULT_REPO = Path(__file__).resolve().parents[2]
+DEFAULT_BASE_BRANCH = "main"
+CONFIG_PATH = Path("factory/config.json")
+
+TITLE = "[factory] Post-merge security scan findings"
+MARKER = "<!-- factory:post-merge-scan -->"
+NOTICE = ("These checks are heuristic pattern matches, not a security or "
+          "compliance certification. They produce false positives and false "
+          "negatives; a clean result does not prove that no secrets, key "
+          "material or policy violations exist.")
+
+MAX_PATH_CHARS = 120
+MAX_FINDING_CHARS = 200
+MAX_PUBLISHED_FINDINGS = 200
+MAX_SCAN_FILE_BYTES = 5 * 1024 * 1024
+ISSUE_SEARCH_LIMIT = 200
+
+# Read-only subcommands the scan may run, and nothing else. Every `git` call
+# goes through git(), which refuses anything outside this allowlist.
+GIT_ALLOWED = frozenset({
+    "rev-parse", "archive", "config", "remote", "cat-file",
+    "ls-tree", "show", "status", "log", "diff",
+})
+
+SECRET_PATTERNS = (
+    ("matches GitHub token pattern", re.compile(r"\bghp_[A-Za-z0-9]{20,}\b")),
+    ("matches GitHub token pattern", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+    ("matches AWS access key id pattern", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("matches Slack token pattern", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("matches Google API key pattern", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("matches PEM private key block pattern",
+     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+)
+
+STATE_PATH_PREFIXES = ("factory/jobs/", ".worktrees/")
+STATE_PATHS = ("factory/metrics.json",)
+WORKFLOW_DIR = ".github/workflows/"
+PULL_REQUEST_TARGET = "pull_request_target"
+WRITE_ALL = re.compile(r"permissions\s*:\s*[\"']?write-all\b")
+
+Finding = collections.namedtuple("Finding", "check path line reason")
+
+
+class ScanError(Exception):
+    """A visible, reported failure: bad configuration, Git, check or `gh`."""
+
+
+# ---- External command helpers ----------------------------------------------
+
+
+def git(repo, *args, binary=False):
+    """One read-only `git -C <repo>` call; refuses non-read-only subcommands."""
+    if not args or args[0] not in GIT_ALLOWED:
+        raise ScanError(
+            f"refusing to run git subcommand outside the read-only allowlist: "
+            f"{list(args[:1]) or ['<none>']}")
+    command = ["git", "-C", str(repo), *args]
+    try:
+        result = subprocess.run(command, capture_output=True, text=not binary)
+    except OSError as exc:
+        raise ScanError(f"`git` could not run: {exc}") from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise ScanError(f"`git {' '.join(args)}` failed: {detail}")
+    return result.stdout
+
+
+def gh(*args, cwd=None):
+    """One thin, mockable `gh` call; all GitHub access goes through here."""
+    command = ["gh", *args]
+    try:
+        result = subprocess.run(command, cwd=str(cwd) if cwd else None,
+                                capture_output=True, text=True)
+    except OSError as exc:
+        raise ScanError(f"`gh` could not run (is the GitHub CLI installed "
+                        f"and authenticated?): {exc}") from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise ScanError(f"`gh {' '.join(args[:2])}` failed: {detail}")
+    return result.stdout
+
+
+# ---- Repository access ------------------------------------------------------
+
+
+def read_base_branch(repo):
+    """base_branch from the scanned checkout's factory/config.json, else main."""
+    try:
+        value = json.loads((repo / CONFIG_PATH).read_text(encoding="utf-8"))
+        branch = value.get("base_branch")
+    except (OSError, ValueError, AttributeError):
+        return DEFAULT_BASE_BRANCH
+    if isinstance(branch, str) and branch.strip():
+        return branch.strip()
+    return DEFAULT_BASE_BRANCH
+
+
+def ensure_repository(repo):
+    """Fail with a distinct message when --repo is not a git repository."""
+    try:
+        git(repo, "rev-parse", "--git-dir")
+    except ScanError as exc:
+        raise ScanError(f"--repo is not a git repository: {repo}") from exc
+
+
+def resolve_commit(repo, ref):
+    """Resolve the base ref to a full commit SHA, failing visibly when absent."""
+    try:
+        return git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}").strip()
+    except ScanError as exc:
+        raise ScanError(
+            f"cannot resolve base ref {ref!r} in {repo}; run `git fetch` first "
+            f"if the remote ref is missing") from exc
+
+
+def build_snapshot(repo, sha):
+    """Extract a fresh read-only snapshot of the committed tree into a temp dir."""
+    tar_bytes = git(repo, "archive", "--format=tar", sha, binary=True)
+    snapshot = Path(tempfile.mkdtemp(prefix="post-merge-scan-"))
+    try:
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tar:
+            try:
+                tar.extractall(snapshot, filter="data")
+            except TypeError:  # Python < 3.12 has no filter= argument
+                tar.extractall(snapshot)
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        shutil.rmtree(snapshot, ignore_errors=True)
+        raise ScanError(f"failed to extract the snapshot of {sha}: {exc}") from exc
+    return snapshot
+
+
+def iter_snapshot_files(snapshot):
+    """Every extracted file as (repository-relative posix path, absolute path)."""
+    for dirpath, dirnames, filenames in os.walk(snapshot):
+        dirnames.sort()
+        for name in sorted(filenames):
+            full = Path(dirpath) / name
+            yield full.relative_to(snapshot).as_posix(), full
+
+
+def read_snapshot_text(path):
+    """Decoded file text, or None for files beyond the scan size limit."""
+    if path.stat().st_size > MAX_SCAN_FILE_BYTES:
+        return None
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+# ---- Checks -----------------------------------------------------------------
+
+
+def check_secrets(snapshot):
+    findings = []
+    for relative, full in iter_snapshot_files(snapshot):
+        text = read_snapshot_text(full)
+        if text is None:
+            continue
+        for number, line in enumerate(text.splitlines(), 1):
+            for reason, pattern in SECRET_PATTERNS:
+                if pattern.search(line):
+                    findings.append(Finding("secrets", relative, number, reason))
+                    break  # one finding per line; first matching pattern wins
+    return findings
+
+
+def check_tracked_state(snapshot):
+    findings = []
+    for relative, _full in iter_snapshot_files(snapshot):
+        if relative.startswith(STATE_PATH_PREFIXES) or relative in STATE_PATHS:
+            reason = "gitignored runtime state must never be committed"
+        elif PurePosixPath(relative).name == ".env":
+            reason = "tracked .env file must not be committed"
+        elif relative.endswith((".pem", ".key")):
+            reason = "tracked key material file must not be committed"
+        else:
+            continue
+        findings.append(Finding("tracked-state", relative, None, reason))
+    return findings
+
+
+def check_workflow_risk(snapshot):
+    findings = []
+    for relative, full in iter_snapshot_files(snapshot):
+        if not relative.startswith(WORKFLOW_DIR) or not relative.endswith(".yml"):
+            continue
+        text = read_snapshot_text(full)
+        if text is None:
+            continue
+        for number, line in enumerate(text.splitlines(), 1):
+            if PULL_REQUEST_TARGET in line:
+                findings.append(Finding("workflow-risk", relative, number,
+                                        "workflow uses pull_request_target"))
+            if WRITE_ALL.search(line):
+                findings.append(Finding("workflow-risk", relative, number,
+                                        "workflow grants write-all permissions"))
+    return findings
+
+
+CHECKS = (
+    ("secrets", check_secrets),
+    ("tracked-state", check_tracked_state),
+    ("workflow-risk", check_workflow_risk),
+)
+
+
+def run_checks(snapshot):
+    """(findings, errors); a broken check fails the run without hiding the rest."""
+    findings, errors = [], []
+    for name, function in CHECKS:
+        try:
+            found = function(snapshot)
+        except Exception as exc:  # a failing check must be visible, never silent
+            errors.append(f"{name} check failed: {type(exc).__name__}: {exc}")
+            continue
+        found.sort(key=lambda item: (item.path, item.line or 0, item.reason))
+        findings.extend(found)
+    return findings, errors
+
+
+# ---- Redaction and rendering ------------------------------------------------
+
+
+def bound(text, limit):
+    text = str(text)
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def render_finding(finding):
+    """One redacted finding line: check, bounded path, line, fixed reason."""
+    location = bound(finding.path, MAX_PATH_CHARS)
+    if finding.line is not None:
+        location = f"{location}:{finding.line}"
+    return bound(f"{finding.check}: {location}: {finding.reason}",
+                 MAX_FINDING_CHARS)
+
+
+def print_report(ref, sha, findings, errors):
+    print("Post-merge security scan (heuristic checks — not a security or "
+          "compliance certification)")
+    print(f"Scanned ref: {ref}")
+    print(f"Commit: {sha}")
+    if errors:
+        print(f"Findings: {len(findings)} (incomplete scan: "
+              f"{len(errors)} check(s) failed)")
+    else:
+        print(f"Findings: {len(findings)}")
+    shown = findings[:MAX_PUBLISHED_FINDINGS]
+    for finding in shown:
+        print(f"- {render_finding(finding)}")
+    if len(findings) > len(shown):
+        print(f"- (+{len(findings) - len(shown)} more findings suppressed)")
+    if errors:
+        print("Scan incomplete: nothing was published to GitHub.")
+
+
+def render_body(findings, ref, sha, owner_repo):
+    """The full tracking-issue body; the marker is always its first line."""
+    lines = [MARKER, ""]
+    if findings:
+        shown = findings[:MAX_PUBLISHED_FINDINGS]
+        lines += [f"## Findings ({len(findings)})", ""]
+        lines += [f"- {render_finding(finding)}" for finding in shown]
+        if len(findings) > len(shown):
+            lines.append(f"- (+{len(findings) - len(shown)} more findings suppressed)")
+    else:
+        lines += ["No findings in this scan.", ""]
+    lines += [
+        "",
+        f"Scanned ref: {ref}",
+        f"Commit: `{sha}`",
+        f"Repository: {owner_repo}",
+        "",
+        NOTICE,
+        "",
+    ]
+    return "\n".join(lines)
+
+
+# ---- Tracking-issue lifecycle -----------------------------------------------
+
+
+@contextlib.contextmanager
+def body_file(text):
+    """Write the issue body to a temp file for --body-file, then remove it."""
+    handle = tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", prefix="post-merge-scan-", suffix=".md",
+        delete=False)
+    path = handle.name
+    try:
+        with handle:
+            handle.write(text)
+        yield path
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def detect_owner_repo(repo):
+    """`owner/name` for the scanned repository; gh resolves it from its remotes."""
+    name = gh("repo", "view", "--json", "nameWithOwner",
+              "--jq", ".nameWithOwner", cwd=repo).strip()
+    if not name or "/" not in name:
+        raise ScanError(f"could not determine the GitHub repository for {repo}")
+    return name
+
+
+def find_tracking_issue(owner_repo):
+    """The one issue with the exact title and leading marker, else None."""
+    raw = gh("issue", "list", "--repo", owner_repo, "--state", "all",
+             "--search", f'"{TITLE}" in:title',
+             "--limit", str(ISSUE_SEARCH_LIMIT),
+             "--json", "number,title,state,body")
+    try:
+        issues = json.loads(raw)
+    except ValueError as exc:
+        raise ScanError(f"unexpected `gh issue list` output: {raw[:200]!r}") from exc
+    matches = [issue for issue in issues
+               if issue.get("title") == TITLE
+               and str(issue.get("body") or "").startswith(MARKER)]
+    if len(matches) > 1:
+        numbers = ", ".join(f"#{issue['number']}" for issue in matches)
+        raise ScanError(
+            f"found {len(matches)} tracking issues ({numbers}); close or delete "
+            f"the duplicates by hand — refusing to pick one")
+    return matches[0] if matches else None
+
+
+def create_issue(owner_repo, body):
+    with body_file(body) as path:
+        out = gh("issue", "create", "--repo", owner_repo, "--title", TITLE,
+                 "--body-file", path)
+    match = re.search(r"/issues/(\d+)\s*$", out.strip())
+    if not match:
+        raise ScanError(f"could not parse the created issue URL from: "
+                        f"{out.strip()[:200]!r}")
+    return int(match.group(1))
+
+
+def update_issue_body(owner_repo, number, body):
+    with body_file(body) as path:
+        gh("issue", "edit", str(number), "--repo", owner_repo, "--body-file", path)
+
+
+def reopen_issue(owner_repo, number):
+    gh("issue", "edit", str(number), "--repo", owner_repo, "--reopen")
+
+
+def close_issue(owner_repo, number):
+    gh("issue", "close", str(number), "--repo", owner_repo)
+
+
+def publish(findings, ref, sha, owner_repo):
+    """Create/update/close/reopen the one tracking issue; never a second one."""
+    issue = find_tracking_issue(owner_repo)
+    body = render_body(findings, ref, sha, owner_repo)
+    if findings:
+        if issue is None:
+            number = create_issue(owner_repo, body)
+            return f"Tracking issue: created #{number}"
+        number = issue["number"]
+        update_issue_body(owner_repo, number, body)
+        if str(issue.get("state") or "").lower() != "open":
+            reopen_issue(owner_repo, number)
+            return f"Tracking issue: reopened and updated #{number}"
+        return f"Tracking issue: updated #{number}"
+    if issue is None:
+        return "No findings; no tracking issue exists and none was created"
+    number = issue["number"]
+    update_issue_body(owner_repo, number, body)
+    close_issue(owner_repo, number)
+    return f"No findings; closed tracking issue #{number}"
+
+
+# ---- Orchestration ----------------------------------------------------------
+
+
+def run_scan(repo, base_flag):
+    """One scan run; returns the process exit code and prints as it goes."""
+    ensure_repository(repo)
+    branch = base_flag or read_base_branch(repo)
+    ref = branch if branch.startswith("origin/") else f"origin/{branch}"
+    sha = resolve_commit(repo, ref)
+    snapshot = build_snapshot(repo, sha)
+    status = 1
+    try:
+        findings, errors = run_checks(snapshot)
+        print_report(ref, sha, findings, errors)
+        if errors:
+            for message in errors:
+                print(f"post-merge-scan: {message}", file=sys.stderr)
+            print("post-merge-scan: incomplete scan; nothing was published to "
+                  "GitHub", file=sys.stderr)
+            return 1
+        owner_repo = detect_owner_repo(repo)
+        result = publish(findings, ref, sha, owner_repo)
+        if not findings:
+            print("No findings.")
+        print(result)
+        status = 0
+        return status
+    finally:
+        try:
+            shutil.rmtree(snapshot)
+        except OSError as exc:
+            message = f"could not remove snapshot directory {snapshot}: {exc}"
+            if status == 0:
+                raise ScanError(message) from exc
+            print(f"post-merge-scan: warning: {message}", file=sys.stderr)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="post-merge-scan", description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--repo", type=Path, default=DEFAULT_REPO,
+                        help="repository to scan "
+                             "(default: the checkout containing this script)")
+    parser.add_argument("--base",
+                        help="branch name to scan, always resolved as "
+                             "origin/<branch> (default: base_branch from the "
+                             "repository's factory/config.json; an origin/… "
+                             "value is used as-is)")
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    repo = args.repo.expanduser().resolve()
+    try:
+        return run_scan(repo, args.base)
+    except ScanError as exc:
+        print(f"post-merge-scan: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
