@@ -68,7 +68,10 @@ def main(argv=None, repo=REPO, task=None):
     try:
         job = json.loads((job_dir / "job.json").read_text())
         model = args.model or route_model(args.agent, repo)
-        cwd = Path(args.cwd or job.get("worktree") or repo).resolve()
+        worktree = Path(job.get("worktree") or repo)
+        cwd = Path(args.cwd).resolve() if args.cwd else (
+            worktree.resolve() if worktree.is_dir() else repo
+        )
         command, _ = build_command(args.agent, args.job_id, model, task, repo, cwd)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"spawn: {exc}", file=sys.stderr)

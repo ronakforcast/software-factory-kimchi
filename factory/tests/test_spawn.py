@@ -69,6 +69,23 @@ class SpawnTest(unittest.TestCase):
             self.assertEqual(calls[0][1]["cwd"], repo.resolve())
             self.assertEqual(calls[1][0][-2:], ["sync", "001-test"])
 
+    def test_main_falls_back_to_repo_when_worktree_missing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self.make_repo(temp)
+            job_dir = repo / "factory" / "jobs" / "001-test"
+            (job_dir / "job.json").write_text(json.dumps(
+                {"id": "001-test", "worktree": str(repo / "missing")}))
+            calls = []
+
+            def fake_run(command, **kwargs):
+                calls.append((command, kwargs))
+                return mock.Mock(returncode=0)
+
+            with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(spawn, "route_model", return_value="m"):
+                self.assertEqual(spawn.main(["intake", "001-test"], repo=repo, task="x"), 0)
+            self.assertEqual(calls[0][1]["cwd"], repo.resolve())
+
     def test_main_propagates_kimchi_failure(self):
         with tempfile.TemporaryDirectory() as temp:
             repo = self.make_repo(temp)
