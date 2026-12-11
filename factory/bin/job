@@ -112,8 +112,46 @@ def run(cmd, cwd=REPO, check=True):
 sleep = time.sleep
 
 
+GH_RETRY_DELAYS = (1, 2, 4)
+
+
+def transient_gh_reason(error):
+    """Describe transient output from a failed gh command, or return None."""
+    message = str(error)
+    marker = "` failed: "
+    if marker not in message:
+        return None
+    detail = message.split(marker, 1)[1]
+    status = re.search(r"\bHTTP(?:/\d+(?:\.\d+)?)?[ :]+(5\d{2})\b", detail, re.I)
+    if not status:
+        status = re.search(r"\bHTTP\s+status(?:\s+code)?\s*[:=]?\s*(5\d{2})\b", detail, re.I)
+    if status:
+        return f"HTTP {status.group(1)}"
+    transient = re.search(
+        r"\b(?:i/o timeout|timed out|context deadline exceeded|"
+        r"connection (?:failed|failure|refused|reset)|reset by peer|"
+        r"network is unreachable|no route to host|no such host|"
+        r"temporary failure in name resolution|DNS lookup failed)\b",
+        detail,
+        re.I,
+    )
+    return transient.group(0) if transient else None
+
+
 def gh(*args):
-    return run(["gh", *args]).stdout
+    retries = 0
+    while True:
+        try:
+            return run(["gh", *args]).stdout
+        except ExecutionError as error:
+            reason = transient_gh_reason(error)
+            if reason is None or retries == len(GH_RETRY_DELAYS):
+                raise
+            delay = GH_RETRY_DELAYS[retries]
+            retries += 1
+            print(f"gh: {reason}; retry {retries}/{len(GH_RETRY_DELAYS)} in {delay}s",
+                  file=sys.stderr)
+            sleep(delay)
 
 
 def gh_json(*args):

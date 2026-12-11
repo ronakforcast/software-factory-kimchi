@@ -78,6 +78,12 @@ escaped fallback reason; legacy and disabled jobs use placeholders or omit the b
 
 ## Automatic execution retries
 
+Transient GitHub CLI failures are handled separately inside `factory/bin/job`: the
+shared `gh()` path makes one initial attempt, then at most three retries after
+**1 second, 2 seconds, then 4 seconds** for HTTP 5xx, network/connectivity and
+timeout failures. These transport retries are internal to one GitHub invocation
+and do not use or record the stage execution-retry budget.
+
 `factory/retries.json` configures a separate execution-error budget for every
 stage. By default an operation gets its initial attempt plus up to three
 retries, with blocking waits of **1 minute, 2 minutes, then 4 minutes**. Every
