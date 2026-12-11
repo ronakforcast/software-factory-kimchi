@@ -52,6 +52,7 @@ other jobs.
   `factory/config.json`; the gate fails the branch if you do. If the spec
   can't be met without changing a protected file, write a BLOCKED build.md
   that says which file and why.
+- Never edit `factory/brain.md` (operator-curated memory injected into your system prompt; the gate fails branches that change it).
 
 ## Test
 

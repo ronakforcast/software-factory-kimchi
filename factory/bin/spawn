@@ -4,8 +4,9 @@
 Usage: spawn <agent> <job-id> [--model <model>] [--cwd <path>] < prompt.txt
 
 The prompt is read from stdin and passed to `kimchi -p` as a literal argv
-entry. The agent contract in .kimchi/agents/<agent>.md is appended as the
-system prompt, the job's absolute session directory is used, and the job is
+entry. The agent contract in .kimchi/agents/<agent>.md, with the operator's
+factory/brain.md merged in by brain_policy, is appended as the system
+prompt, the job's absolute session directory is used, and the job is
 synced after the session exits. This replaces in-process subagents: every
 factory agent is its own Kimchi session.
 """
@@ -22,6 +23,7 @@ BIN = Path(__file__).resolve().parent
 if str(BIN) not in sys.path:
     sys.path.insert(0, str(BIN))
 import mcp_policy  # noqa: E402
+import brain_policy  # noqa: E402
 
 
 def route_model(agent, repo):
@@ -45,7 +47,7 @@ def build_command(agent, job_id, model, task, repo, cwd):
         "kimchi", "-p", task,
         "--model", model,
         "--session-dir", str(sessions),
-        "--append-system-prompt", contract.read_text(),
+        "--append-system-prompt", brain_policy.system_prompt(repo, contract.read_text()),
         "--approve",
         *mcp_policy.launch_args(repo),
     ]
