@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Generate a factory pull request body from the spec, build evidence, and Git."""
+
+import argparse
+import posixpath
+import re
+import subprocess
+import sys
+from pathlib import Path, PurePosixPath
+from urllib.parse import quote, unquote, urlsplit
+
+HEADING = re.compile(r"^ {0,3}(#{1,2})[ \t]+(.*?)[ \t]*$")
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+DIFF_STATUS = {b"A": "Added", b"D": "Deleted", b"M": "Modified", b"R": "Renamed", b"T": "Modified"}
+LIST_PREFIX = re.compile(r"^(\s*(?:[-+*]|\d+[.)])[ \t]+)?(.*)$")
+CLOSING_DIRECTIVE = re.compile(
+    r"^(?:closes?|closed|fixes?|fixed|resolves?|resolved)(?:\s*:\s*|\s+)", re.IGNORECASE
+)
+ISSUE_REFERENCE = re.compile(
+    r"(?<![\w/])(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+\b"
+    r"|\[[^\]]+\]\([^)]+\)|https?://\S+", re.IGNORECASE
+)
+INLINE_CODE = re.compile(r"`+[^`\n]*`+")
+IMAGE = re.compile(
+    r"!\[(?P<alt>(?:\\.|[^\]\\])*)\]"
+    r"\(\s*(?P<destination><[^>\n]*>|[^\s)]+)"
+    r"(?P<title>\s+(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\([^)]*\)))?\s*\)"
+)
+IMAGE_SUFFIXES = {".apng", ".avif", ".bmp", ".gif", ".jpeg", ".jpg", ".png", ".svg", ".webp"}
+
+
+def markdown_lines(markdown):
+    """Identify fenced code without changing the lines we copy as evidence."""
+    fence = None
+    for line in markdown.split("\n"):
+        match = FENCE.match(line)
+        if fence:
+            yield line, True
+            if match and match[1].startswith(fence) and not match[2].strip():
+                fence = None
+        elif match and (match[1][0] == "~" or "`" not in match[2]):
+            fence = match[1]
+            yield line, True
+        else:
+            yield line, False
+
+
+def read_sections(path):
+    try:
+        markdown = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f"cannot read {path}: {exc}") from exc
+
+    sections = {}
+    current = None
+    for line, fenced in markdown_lines(markdown):
+        heading = None if fenced else HEADING.match(line)
+        if heading:
+            name = re.sub(r"[ \t]+#+$", "", heading[2])
+            current = name if heading[1] == "##" and name not in sections else None
+            if current is not None:
+                sections[current] = []
+        elif current is not None:
+            sections[current].append(line)
+    return {name: "\n".join(lines).strip("\n") for name, lines in sections.items()}
+
+
+def required_section(sections, name, path):
+    content = sections.get(name, "")
+    if not content.strip():
+        raise ValueError(f"{path}: missing or empty ## {name} section")
+    return content
+
+
+def substantive(content):
+    for line in content.splitlines():
+        text = LIST_PREFIX.match(line)[2].strip()
+        if text and text.lower() not in {"none", "none.", "n/a"}:
+            return True
+    return False
+
+
+def related_issues(content):
+    lines = []
+    for line in content.splitlines():
+        prefix, text = LIST_PREFIX.match(line).groups()
+        text = CLOSING_DIRECTIVE.sub("", text.strip())
+        if text and ISSUE_REFERENCE.search(text):
+            lines.append((prefix or "") + text)
+    return "\n".join(lines)
+
+
+def git(*args):
+    result = subprocess.run(["git", *args], capture_output=True, check=False)
+    if result.returncode:
+        raise ValueError(result.stderr.decode("utf-8", "replace").strip() or "Git command failed")
+    return result.stdout
+
+
+def code_path(path):
+    path = path.decode("utf-8", "backslashreplace")
+    path = re.sub(r"[\x00-\x1f\x7f]", lambda match: f"\\x{ord(match[0]):02x}", path)
+    delimiter = "`" * (max(map(len, re.findall(r"`+", path)), default=0) + 1)
+    if path.startswith(("`", " ")) or path.endswith(("`", " ")):
+        path = f" {path} "
+    return f"{delimiter}{path}{delimiter}"
+
+
+def files_changed(base, head):
+    try:
+        base_commit = git("rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").decode().strip()
+        diff = git(
+            "diff", "--name-status", "-z", "--find-renames", "--no-ext-diff", "--no-textconv",
+            "--no-relative", "--ignore-submodules=none", f"{base_commit}...{head}", "--",
+        )
+    except ValueError as exc:
+        raise ValueError(f"cannot read committed diff from {base} to HEAD: {exc}") from exc
+
+    entries = iter(diff.split(b"\0")[:-1])
+    lines = []
+    for status in entries:
+        kind = status[:1]
+        if kind not in DIFF_STATUS:
+            raise ValueError(f"unexpected Git diff status: {status!r}")
+        path = code_path(next(entries))
+        if kind == b"R":
+            path += f" → {code_path(next(entries))}"
+        lines.append(f"- {DIFF_STATUS[kind]}: {path}")
+    return "\n".join(lines) or "No committed file changes."
+
+
+def committed_image(head, path, match):
+    normalized = posixpath.normpath(path)
+    if normalized in {".", ".."} or normalized.startswith(("../", "/")):
+        return None
+    if PurePosixPath(normalized).suffix.lower() not in IMAGE_SUFFIXES:
+        return None
+
+    entry = git("ls-tree", "-z", head, "--", normalized)
+    if not entry:
+        return None
+    metadata, separator, _ = entry[:-1].partition(b"\t")
+    fields = metadata.split()
+    if not separator or len(fields) != 3 or fields[0] not in {b"100644", b"100755"} or fields[1] != b"blob":
+        return None
+
+    url = f"../blob/{head}/{quote(normalized, safe='/')}?raw=true"
+    return f"![{match['alt']}](<{url}>{match['title'] or ''})"
+
+
+def screenshots(content, head):
+    images = []
+    for line, fenced in markdown_lines(content):
+        if fenced:
+            continue
+        searchable = INLINE_CODE.sub(lambda match: " " * len(match[0]), line)
+        for match in IMAGE.finditer(searchable):
+            original = line[match.start():match.end()]
+            destination = match["destination"]
+            if destination.startswith("<") and destination.endswith(">"):
+                destination = destination[1:-1]
+            try:
+                parsed = urlsplit(destination)
+            except ValueError:
+                continue
+            if parsed.scheme.lower() in {"http", "https"} and parsed.netloc:
+                images.append(original)
+            elif not parsed.scheme and not parsed.netloc and parsed.path:
+                image = committed_image(head, unquote(parsed.path), match)
+                if image:
+                    images.append(image)
+    return "\n\n".join(images)
+
+
+def render(job_dir, issue, base):
+    spec_path, build_path = job_dir / "spec.md", job_dir / "build.md"
+    spec = read_sections(spec_path)
+    summary = required_section(spec, "Summary", spec_path)
+    build = read_sections(build_path)
+    validation = required_section(build, "Validation", build_path)
+    head = git("rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+    sections = [
+        ("Summary", summary),
+        ("Files changed", files_changed(base, head)),
+        ("Test coverage", validation),
+    ]
+    for name in ("Breaking changes", "Migration steps"):
+        content = spec.get(name, "")
+        if substantive(content):
+            sections.append((name, content))
+    image_evidence = screenshots(build.get("Screenshots", ""), head)
+    if image_evidence:
+        sections.append(("Screenshots", image_evidence))
+    related = related_issues(spec.get("Related issues", ""))
+    if related:
+        sections.append(("Related issues", related))
+    return f"Closes #{issue}\n\n" + "\n\n".join(f"## {name}\n{content}" for name, content in sections) + "\n"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--job-dir", type=Path, required=True)
+    parser.add_argument("--issue", required=True)
+    parser.add_argument("--base", required=True)
+    args = parser.parse_args()
+    if not re.fullmatch(r"[1-9][0-9]*", args.issue):
+        parser.error("--issue must be a positive GitHub issue number")
+    if not args.base.strip():
+        parser.error("--base must name a Git ref")
+    try:
+        body = render(args.job_dir, args.issue, args.base)
+    except (OSError, ValueError) as exc:
+        print(f"pr-body: {exc}", file=sys.stderr)
+        return 1
+    sys.stdout.write(body)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -52,6 +52,25 @@ name for pinning a complete model ID. Reviewer selection and baseline models
 still come from risk and surfaces in `factory/config.json`; per-reviewer
 entries in `models.json` optionally override those baselines.
 
+## Automatic PR descriptions
+
+Every ordinary and Ferment build writes its current `build.md`, then runs the
+standard-library `factory/bin/pr-body` helper. The builder uses the generated
+file when creating the initial draft PR and replaces the body with
+`gh pr edit --body-file` after every later build round, not just when pushing
+new commits. Each body starts with exactly one primary `Closes #<issue>` line.
+
+The helper copies `## Summary` from `spec.md`, lists added, modified, deleted
+and renamed paths from the committed three-dot branch diff, and copies the
+current `## Validation` evidence as test coverage. Dedicated spec sections add
+breaking changes, migration steps and explicitly related issues only when they
+contain substantive evidence; related references never become extra closing
+directives. Existing Markdown images in `build.md`'s optional `## Screenshots`
+section are included only for absolute URLs or committed repository-relative
+images. The generator does not infer coverage metrics, capture screenshots,
+upload or store images, call an AI service, or preserve manual edits when the
+factory-owned body is regenerated.
+
 ## Post-intake execution routing
 
 After intake accepts a job and before spec, `factory/bin/route <id>` still selects reviewers

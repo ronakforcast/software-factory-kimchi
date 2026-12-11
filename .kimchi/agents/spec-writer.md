@@ -43,6 +43,18 @@ in the main checkout; your one file goes there.
 Where this lives in the codebase: the files, components and data involved, and
 how they work today. Cite paths.
 
+## Breaking changes
+Document breaking changes supported by the issue and intake evidence, or omit
+this section.
+
+## Migration steps
+Document required migration steps supported by the issue and intake evidence,
+or omit this section.
+
+## Related issues
+List only related issue references or Markdown links supported by the issue and
+intake evidence, or omit this section.
+
 ## Requirements
 Numbered list of what must be true when the work is done.
 
@@ -65,6 +77,9 @@ The approver escalates to a human when one of these is a product decision.
 
 - `## Summary` comes right after the issue line: 3 to 5 short bullets a human
   can skim on the dashboard. The detail goes in the sections below it.
+- `## Breaking changes`, `## Migration steps` and `## Related issues` are
+  optional. Omit each one unless the issue and intake evidence supports its
+  content; never invent breaking changes, migrations or issue relationships.
 - Don't stop to ask. Intake already asked the author everything only they
   could answer. Make the remaining calls yourself and list them under
   Assumptions.

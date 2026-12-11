@@ -79,15 +79,23 @@ command you ran and its result, or what the page showed.
   --porcelain` should print nothing when you finish.
 - Push with `git push -u origin <branch>`. Push only the job branch, never
   anything else.
-- If the branch has no PR yet (`gh pr view <branch>` fails), open it as a draft:
-  `gh pr create --draft --base <base> --head <branch> --title "<spec title>" --body "Closes #<issue>"`
-  followed by a blank line and your Summary. Once it exists, just push; the PR
-  updates itself. Never mark the PR ready and never merge it.
+- Write the current round's `build.md` evidence first. Then, from the worktree,
+  create a temporary body file and regenerate the description on every round:
+  `body_file="$(mktemp)" && factory/bin/pr-body --job-dir <absolute-job-folder> --issue <issue> --base origin/<base> > "$body_file"`.
+- If the branch has no PR yet (`gh pr view <branch>` fails), open it as a draft
+  with the existing base, head and title behavior:
+  `gh pr create --draft --base <base> --head <branch> --title "<spec title>" --body-file "$body_file"`.
+- Once the PR exists, replace its body after every subsequent build round:
+  `gh pr edit <branch> --body-file "$body_file"`. Pushing alone is not enough.
+  Remove the temporary body file after a successful GitHub operation.
+- A failed generation, draft creation or PR-body update means the build is not
+  successful: change `build.md` to `STATUS: BLOCKED` and record the diagnostic.
+  Never mark the PR ready and never merge it.
 
 ## Write build.md
 
-Rewrite it at the end of every round. Keep the Log from earlier rounds and add
-an entry for this one.
+Rewrite it before the PR-body step at the end of every round. Keep the Log from
+earlier rounds and add an entry for this one.
 
 ```markdown
 STATUS: READY
@@ -107,6 +115,10 @@ The files changed and what each change does.
 ## Validation
 The commands you ran and whether each one passed.
 
+## Screenshots
+Existing Markdown image evidence for a UI change, using absolute URLs or valid
+committed repository-relative images.
+
 ## Log
 ### Round <N>
 What you did this round. On rounds after the first, list each gate failure or
@@ -114,7 +126,9 @@ review finding and what you did about it, or why you didn't change anything.
 ```
 
 `## Summary` is 3 to 5 short bullets a human can skim on the dashboard. The
-detail goes in the sections below it.
+detail goes in the sections below it. Omit `## Screenshots` entirely when no
+screenshots already exist for a UI change; never capture, upload or store an
+image just to populate this section.
 
 Write `STATUS: BLOCKED` on the first line instead when you can't meet the spec:
 it contradicts itself, it needs a decision only a human can make, or something

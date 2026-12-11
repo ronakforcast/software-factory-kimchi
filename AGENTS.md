@@ -222,7 +222,7 @@ route (script)    picks reviewers/models; optional size/execution classification
 spec-writer (auto) → spec.md
         ▼
 builder (auto) → ordinary Agent, or high-complexity one-shot Ferment
-                commits, pushes, opens a draft PR "Closes #n"
+                commits, pushes, writes build.md, generates/refreshes a draft PR
         ▼            ▲
 gate (script) ─FAIL──┤  factory/checks.sh; no reviewer runs on a failing build
         ▼ PASS       │
@@ -231,6 +231,22 @@ reviewers ─CHANGES───┘  code from risk, + ux & ui on UI changes, + sec
 approver (auto) ── APPROVE  → sync with main, gate again, gh pr merge
                 └─ ESCALATE → PR ready for you, issue labeled factory:needs-human
 ```
+
+### Automatic PR descriptions
+
+After every build round, the shared builder contract writes the current
+`build.md` and uses `factory/bin/pr-body` to generate the PR description. The
+initial draft is created with that body and every later round replaces it with
+`gh pr edit --body-file`; ordinary and Ferment builds both follow this flow.
+The single primary `Closes #<issue>` line stays at the top.
+
+The body combines the spec's `## Summary`, the committed three-dot diff's added,
+modified, deleted and renamed files, and the build's `## Validation` evidence.
+Substantive dedicated spec sections conditionally add breaking changes,
+migration steps and related issues without adding closing directives. Existing
+Markdown screenshots are included only from absolute URLs or valid committed
+repository-relative images. No coverage metric is inferred, and no screenshot
+is captured, uploaded or stored by the generator.
 
 ### Post-intake execution routing
 
@@ -326,6 +342,7 @@ factory/
   bin/workspace.py            Kimchi API, source transport, remote PTY, and cleanup
   bin/spawn                   runs each factory agent as a headless Kimchi session
   bin/mcp_policy.py           shared MCP policy validation and literal argv
+  bin/pr-body                 deterministic PR-body generation from specs, diffs and build evidence
   bin/job                     the only writer of job.json; refuses illegal moves; merges
   bin/ferment                 literal-argv one-shot Ferment launcher for complex builds
   bin/gate                    reconstructs the job tree remotely → round-N/checks.md
