@@ -906,13 +906,13 @@ def sync(job):
     job["cost_usd"], job["tokens_total"] = transcript_usage(job)
     job["progress"] = derive_progress(job)
     update_build_timing(job)
-    sync_teleport(job)
     return job
 
 
 def sync_and_publish(job):
     """Persist derived local state even when either remote publication fails."""
     job = sync(job)
+    sync_teleport(job)
     publish_cost(job)
     publish_progress(job)
     save(job)

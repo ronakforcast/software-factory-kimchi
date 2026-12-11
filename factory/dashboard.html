@@ -57,7 +57,7 @@
   .slots[hidden] { display: none; }
   .slots progress { width: 120px; height: 8px; accent-color: var(--active); }
   .running-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 10px; }
-  .teleport { color: #79c0ff; border: 1px solid #386b94; border-radius: 4px; padding: 1px 5px; font-size: 11px; }
+  .teleport { color: var(--active); border: 1px solid color-mix(in srgb, var(--active) 45%, transparent); border-radius: 4px; padding: 1px 5px; font-size: 11px; white-space: nowrap; }
   .running-grid .card { min-width: 0; margin-bottom: 0; }
   .running-card .meta { flex-wrap: wrap; }
   .running-details { display: grid; gap: 4px; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); font-family: var(--mono); font-size: 10.5px; }
@@ -108,7 +108,7 @@
   .card.done { opacity: .72; }
   .card.rejected .feature { text-decoration: line-through; text-decoration-color: var(--faint); }
   .flag.wait { color: var(--changes); }
-  .card-top { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+  .card-top { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 4px; }
   .num { font-family: var(--mono); font-size: 12px; color: var(--muted); }
   .card-top .num { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .pulse {

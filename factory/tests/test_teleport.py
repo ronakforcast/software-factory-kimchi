@@ -191,6 +191,19 @@ class TeleportTests(unittest.TestCase):
         legacy = self.make_job(elapsed=None, pr=None)
         self.assertEqual(job.build_duration(legacy), "-")
 
+    def test_repeated_summary_posts_no_teleport_comments(self):
+        value = self.make_job(elapsed=1800)
+        with mock.patch.object(job, "resolve", return_value=value), \
+                mock.patch.object(job, "gh_json") as github, \
+                mock.patch.object(job, "git") as git, \
+                contextlib.redirect_stdout(io.StringIO()):
+            job.cmd_summary([value["id"]])
+            job.cmd_summary([value["id"]])
+        github.assert_not_called()
+        git.assert_not_called()
+        job.comment.assert_not_called()
+        self.assertNotIn("teleport", value)
+
 
 class SessionRequestTests(unittest.TestCase):
     def test_authenticated_paginated_session_list(self):

@@ -154,10 +154,14 @@ flagged job's gitignored Ferment UUID snapshot, saving its current phase/step an
 latest grade for both board cards; malformed or missing state never fails the
 job stage. The watcher's separate non-blocking
 watch lock makes duplicate starts harmless; it never holds the normal transition
+lock between ticks. It exits on `needs-info`, `needs-human`, `merged`, `rejected`
+or interruption, so completed and waiting jobs need no manually orphaned process.
+This independent heartbeat does not change the rule that the orchestrator itself
+does not poll agents.
 
 For long builds, keep the normal watcher running. `factory/teleport.json`
 controls the 30-minute default threshold and optional workspace reference.
-The watcher offers exactly one user-run command:`/teleport --fast --git-repo <origin> --branch <branch> [--workspace <ref>] factory-<job-id>`.
+The watcher offers exactly one user-run command: `/teleport --fast --git-repo <origin> --branch <branch> [--workspace <ref>] factory-<job-id>`.
 Never invoke that slash command or claim the builder subagent migrated. Tell the
 user to approve Kimchi's consented push/pull workflow after cloud work. Prerequisites
 are checked with `factory/bin/teleport check`; `factory/bin/teleport poll <job-id>`
@@ -168,10 +172,6 @@ a clean worktree; empty or unsafe results go to `needs-human`, while API failure
 remain retryable. The user's persistent Teleport workspace is not the disposable
 `factory-ci` gate workspace and is never managed by the factory. Dashboard cloud
 badges do not add stages or Project columns.
-lock between ticks. It exits on `needs-info`, `needs-human`, `merged`, `rejected`
-or interruption, so completed and waiting jobs need no manually orphaned process.
-This independent heartbeat does not change the rule that the orchestrator itself
-does not poll agents.
 
 Every prompt starts with the job's header, built from `job.json`:
 
