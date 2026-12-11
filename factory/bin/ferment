@@ -15,6 +15,11 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+BIN = Path(__file__).resolve().parent
+if str(BIN) not in sys.path:
+    sys.path.insert(0, str(BIN))
+import mcp_policy  # noqa: E402
+
 TERMINAL = {"complete", "abandoned"}
 NONTERMINAL = {"draft", "planned", "running", "paused"}
 
@@ -73,14 +78,19 @@ def main(argv=None, repo=REPO, task=None, sync_runner=sync):
     sessions.mkdir(parents=True, exist_ok=True)
     try:
         builder_contract = (repo / ".kimchi" / "agents" / "builder.md").read_text()
+        mcp_args = mcp_policy.launch_args(repo)
     except OSError as e:
         print(f"ferment: couldn't read builder contract: {e}", file=sys.stderr)
+        return 2
+    except mcp_policy.McpConfigError as e:
+        print(f"ferment: {e}", file=sys.stderr)
         return 2
     command = [
         "kimchi", "-p", task, "--ferment-oneshot", "--approve",
         "--model", "kimchi-dev/kimi-k3.1-pro",
         "--session-dir", str(sessions),
         "--append-system-prompt", builder_contract,
+        *mcp_args,
     ]
     try:
         result = subprocess.run(command, cwd=worktree, env=env, check=False)

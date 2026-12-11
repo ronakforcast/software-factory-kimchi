@@ -54,6 +54,64 @@ and cleanup failures fail the gate. Every created workspace is deleted in all
 outcomes, and a deletion failure fails an otherwise passing gate. See the
 [Remote Workspaces API](https://docs.kimchi.dev/docs/coding-workspaces-api.md).
 
+### MCP tool integration
+
+`factory/mcp.json` is a separate, disabled-by-default launch policy because
+`factory/config.json` is protected. Its committed default is
+`{"enabled": false, "config_path": null}`. A missing policy or
+`"enabled": false` preserves the current launch argv and does not read the
+target. When enabled, `config_path` must be a non-empty path to a readable JSON
+file; absolute paths are used as-is and relative paths resolve against the main
+checkout, not a job worktree. An invalid policy or target fails the launch
+cleanly before Kimchi starts, without printing the target contents or
+environment values.
+
+Both `factory/bin/spawn` and `factory/bin/ferment` append exactly one
+`--mcp-config <resolved-path>` pair to ordinary, Ferment, and nonterminal
+Ferment-resume launches. The server config is passed through unchanged and the
+child inherits the operator environment. Kimchi owns authentication: the
+factory does not interpolate credentials, provision accounts, or copy server
+configuration into the repository or `job.json`. An operator-owned config can
+use environment placeholders such as `"Authorization": "Bearer
+${JIRA_MCP_TOKEN}"` or `"env": {"DOCS_API_KEY": "${DOCS_API_KEY}"}`; examples
+contain placeholders only, never real tokens.
+
+For example, this operator-owned server config uses placeholders only:
+
+```json
+{
+  "mcpServers": {
+    "jira": {
+      "url": "https://mcp.example.internal/jira",
+      "headers": {"Authorization": "Bearer ${JIRA_MCP_TOKEN}"}
+    },
+    "internal-docs": {
+      "command": "npx",
+      "args": ["-y", "@example/internal-docs-mcp"],
+      "env": {"DOCS_API_KEY": "${DOCS_API_KEY}"}
+    }
+  }
+}
+```
+
+`factory/bin/job sync` adds `mcp_usage` to new and legacy jobs and counts
+attempted MCP calls from controlled `factory/jobs/<job-id>/sessions/**/*.jsonl`
+transcripts only. It recognizes Kimchi's recorded `mcp` gateway and `mcp__...`
+direct/namespace tool names; ordinary tools and unprefixed adapter-specific
+names are not classified. It counts call records regardless of eventual success,
+attributes each to the stage of the sync that first ingests it, and keeps
+repeated syncs idempotent with per-file offsets and a bounded stable-call-ID
+hash set. Missing, partial, or malformed transcripts never reset saved counts,
+and collection is independent of the current MCP policy.
+
+`mcp_usage` has `total_calls`, `by_tool`, and `by_stage`. `by_tool` retains at
+most 64 names of at most 128 characters and aggregates additional names under
+`__other__` (at most 65 keys); `total_calls` and `by_stage` stay exact, with
+known pipeline stages plus `unknown`. Tool inputs, outputs, results, prompts,
+credentials, and legacy global transcripts are never stored or scanned. This
+is telemetry only: no rate limiting, success/latency metrics, dashboards, or
+built-in Jira/Slack/Confluence connectors.
+
 ### Using GitHub as Your Board (No localhost needed!)
 
 Instead of running a local dashboard, use GitHub's built-in views:
@@ -167,6 +225,7 @@ selector. See README.md for the response schema and policy details.
     approver.md               auto default   APPROVE or ESCALATE
 factory/
   config.json                 concurrency, rounds, labels, routing, protected paths, prices
+  mcp.json                    default-off optional MCP launch policy
   execution-routing.json      default-off execution classifier, size caps, local fallback
   retries.json                per-stage execution-error budgets and exponential backoff
   budget.json                 opt-in per-job, UTC daily and ISO-weekly cost limits
@@ -174,9 +233,11 @@ factory/
   checks.sh                   your repo's checks (add your commands here)
   workspace.json              isolated workspace resources, egress, and secret reference
   requirements.txt            pinned synchronous WebSocket client
+  tests/test_mcp.py           offline MCP usage and transcript tests
   tests/test_workspace.py     offline workspace lifecycle and security tests
   bin/workspace.py            Kimchi API, source transport, remote PTY, and cleanup
   bin/spawn                   runs each factory agent as a headless Kimchi session
+  bin/mcp_policy.py           shared MCP policy validation and literal argv
   bin/job                     the only writer of job.json; refuses illegal moves; merges
   bin/ferment                 literal-argv one-shot Ferment launcher for complex builds
   bin/gate                    reconstructs the job tree remotely → round-N/checks.md

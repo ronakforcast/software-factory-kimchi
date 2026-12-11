@@ -18,6 +18,10 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+BIN = Path(__file__).resolve().parent
+if str(BIN) not in sys.path:
+    sys.path.insert(0, str(BIN))
+import mcp_policy  # noqa: E402
 
 
 def route_model(agent, repo):
@@ -43,6 +47,7 @@ def build_command(agent, job_id, model, task, repo, cwd):
         "--session-dir", str(sessions),
         "--append-system-prompt", contract.read_text(),
         "--approve",
+        *mcp_policy.launch_args(repo),
     ]
     return command, sessions
 

@@ -229,6 +229,7 @@ sys.exit(int(os.environ.get('STUB_EXIT', '0')))
             "PATH": f"{self.bin}:{os.environ['PATH']}",
             "CAPTURE": str(self.capture),
             "KIMCHI_ACTIVE_FERMENT": "inherited-id",
+            "KIMCHI_PERMISSIONS": "prompt",
         })
         self.env.start()
         self.job = {"id": "003-complexity", "worktree": str(self.worktree),
@@ -302,6 +303,47 @@ sys.exit(int(os.environ.get('STUB_EXIT', '0')))
         self.job["ferment"] = {"id": UUID, "status": "complete"}
         self.assertEqual(self.launch(), 0)
         self.assertIsNone(self.captured()["active"])
+
+    def write_policy(self, policy):
+        path = self.repo / "factory" / "mcp.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(policy))
+        return path
+
+    def write_config(self, relative="mcp-servers.json"):
+        path = self.repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"mcpServers": {}}')
+        return path
+
+    def test_enabled_policy_adds_one_mcp_config_to_new_launch(self):
+        config = self.write_config("config/mcp.json")
+        self.write_policy({"enabled": True, "config_path": "config/mcp.json"})
+        self.assertEqual(self.launch(), 0)
+        argv = self.captured()["argv"]
+        self.assertEqual(argv.count("--mcp-config"), 1)
+        self.assertEqual(argv[argv.index("--mcp-config") + 1], str(config.resolve()))
+
+    def test_enabled_policy_adds_one_mcp_config_to_nonterminal_resume(self):
+        config = self.write_config()
+        self.write_policy({"enabled": True, "config_path": "mcp-servers.json"})
+        self.job["ferment"] = {"id": UUID, "status": "running"}
+        self.assertEqual(self.launch("--resume"), 0)
+        captured = self.captured()
+        self.assertEqual(captured["active"], UUID)
+        self.assertEqual(captured["argv"].count("--mcp-config"), 1)
+        self.assertEqual(captured["argv"][captured["argv"].index("--mcp-config") + 1],
+                         str(config.resolve()))
+
+    def test_disabled_policy_omits_mcp_config(self):
+        self.write_policy({"enabled": False, "config_path": "missing.json"})
+        self.assertEqual(self.launch(), 0)
+        self.assertNotIn("--mcp-config", self.captured()["argv"])
+
+    def test_invalid_enabled_policy_fails_before_kimchi(self):
+        self.write_policy({"enabled": True, "config_path": "missing.json"})
+        self.assertEqual(self.launch(), 2)
+        self.assertFalse(self.capture.exists())
 
 
 if __name__ == "__main__":
