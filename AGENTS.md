@@ -202,9 +202,14 @@ normal builder contract; low/medium and legacy jobs retain ordinary Agent builds
 Interrupted nonterminal runs resume the same UUID, while terminal runs and new
 rounds are never automatically reattached or replaced by a normal-builder fallback.
 
+The shared `gh()` path in `factory/bin/job` makes one initial GitHub CLI attempt,
+then at most three retries after **1, 2 and 4 seconds** for transient HTTP 5xx,
+network/connectivity and timeout failures. These transport retries stay inside
+one invocation and do not use or record stage execution-retry budgets.
+
 Execution retries are separate from `max_rounds`: `factory/retries.json` sets
-an independent `max_retries` budget for each stage, with waits of 1, 2 and 4
-minutes under the default configuration. Only execution failures retry; a
+an independent `max_retries` budget for each stage, with waits of **1, 2 and 4
+minutes** under the default configuration. Only execution failures retry; a
 negative gate, review, build or approver verdict still follows the normal
 build-round workflow.
 
