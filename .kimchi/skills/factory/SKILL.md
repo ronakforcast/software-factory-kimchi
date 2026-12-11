@@ -235,7 +235,12 @@ For reviewers, pass `--model` from the saved `job.json` `agents.reviewers` map,
 using the full Kimchi model identifier (e.g. `kimchi-dev/glm-5.3-flash`). Keep
 using that saved map for retries and replacement reviewer launches. The route
 flow selects reviewers and their baseline models from `config.json`, then
-applies any full-reviewer-name overrides from `models.json`.
+applies any full-reviewer-name overrides from `models.json`. Builder and
+reviewer model families are intentionally different to reduce correlated
+errors between what a builder writes and what its review can catch; this is
+design intent, not an enforced guarantee — `auto`, configured baselines and
+overrides keep their current meanings and no selection rule checks that the
+chosen families actually differ.
 
 When `config.json` has a top-level `path_reviewers` map of case-sensitive
 globs to reviewer lists (an operator decision; a job never edits the protected
@@ -494,7 +499,12 @@ incrementally for the watcher's gate-only test output.
 bash turn**, so they run as parallel background sessions:
 `factory/bin/spawn reviewer-<r> <id> --model <model> < <prompt-file>`, model
 from the same map (use full Kimchi model ID like `kimchi-dev/glm-5.3-flash`),
-prompt `<header> Review round <N>.` plus the port for `ux` and `ui`.
+prompt `<header> Review round <N>. Review <job folder>/spec.md, the branch
+diff (git diff <base>...HEAD) and the current <job folder>/round-<N>/checks.md;
+do not read or use <job folder>/build.md or the builder's reported results as
+evidence, and write a complete ## criteria_results table with one PASS/FAIL
+evidence row per numbered spec acceptance criterion.` plus the port for `ux`
+and `ui`.
 **WAIT FOR ALL.** A reviewer crash, timeout or launcher failure uses the
 shared execution-failure procedure with stage `review` and that reviewer as
 `--target`. After each reviewer exits successfully, while the others may still
@@ -508,7 +518,7 @@ On its first verification failure, run
 `factory/bin/job retry <id> review --target <r> --artifact "<verification error>"`.
 On `RETRY`, resume only reviewer `<r>` with its saved model and usual job
 header and prompt:
-`<header> Review round <N>. Write the file <absolute job folder>/round-<N>/review-<r>.md. Its first line must be exactly VERDICT: PASS or VERDICT: CHANGES.`
+`<header> Review round <N>. Review <job folder>/spec.md, the branch diff (git diff <base>...HEAD) and the current <job folder>/round-<N>/checks.md; do not read or use <job folder>/build.md or the builder's reported results as evidence. Write the file <absolute job folder>/round-<N>/review-<r>.md with a complete ## criteria_results table (one PASS/FAIL evidence row per numbered spec acceptance criterion). Its first line must be exactly VERDICT: PASS or VERDICT: CHANGES.`
 Do not launch or modify any other reviewer. After that agent exits
 successfully, verify the same target again. Continue normally if it is valid;
 on a second failure, invoke the same `--artifact` retry command, which returns
