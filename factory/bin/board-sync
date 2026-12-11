@@ -70,6 +70,36 @@ def get_project_items():
             issues[number] = node["id"]
     return issues, prs
 
+_REPO_URL = None
+
+
+def repo_url():
+    global _REPO_URL
+    if _REPO_URL is None:
+        _REPO_URL = run_gh(["repo", "view", "--json", "url", "--jq", ".url"])
+    return _REPO_URL
+
+
+def add_project_item(url):
+    """Add an issue or PR to the project and return its item id."""
+    added = run_gh(["project", "item-add", str(PROJECT_NUMBER),
+                    "--owner", PROJECT_OWNER, "--url", url,
+                    "--format", "json", "--jq", ".id"])
+    return added or None
+
+
+def job_pr_number(job):
+    """Return the job's PR number, discovering it from the branch when needed."""
+    if job.get("pr"):
+        return job["pr"]
+    branch = job.get("branch")
+    if not branch:
+        return None
+    found = run_gh(["pr", "list", "--head", branch, "--json", "number",
+                    "--jq", ".[0].number // empty"])
+    return int(found) if found and found.isdigit() else None
+
+
 def update_status(item_id, status_option_id):
     """Update a project item's status."""
     mutation = '''
@@ -154,13 +184,21 @@ def sync_job(job_id):
     item_id = items.get(issue)
 
     if not item_id:
-        print(f"Issue #{issue} not in project board", file=sys.stderr)
-        return False
+        item_id = add_project_item(f"{repo_url()}/issues/{issue}")
+        if not item_id:
+            print(f"Issue #{issue} could not be added to the project", file=sys.stderr)
+            return False
+        print(f"#{issue} added to project")
 
     update_status(item_id, status_id)
-    if job.get("pr") and prs.get(job["pr"]):
-        update_status(prs[job["pr"]], status_id)
-        print(f"PR #{job['pr']} → {stage}")
+    pr_number = job_pr_number(job)
+    if pr_number:
+        pr_item = prs.get(pr_number)
+        if not pr_item:
+            pr_item = add_project_item(f"{repo_url()}/pull/{pr_number}")
+        if pr_item:
+            update_status(pr_item, status_id)
+            print(f"PR #{pr_number} → {stage}")
 
     # Close rejected issues so Done status is accurate
     if stage == "rejected":
@@ -199,18 +237,38 @@ def sync_all():
         
         item_id = items.get(issue)
         if not item_id:
-            continue
-        
-        update_status(item_id, status_id)
-        if job.get("pr") and prs.get(job["pr"]):
-            update_status(prs[job["pr"]], status_id)
-            print(f"PR #{job['pr']} → {stage}")
+            item_id = add_project_item(f"{repo_url()}/issues/{issue}")
+            if item_id:
+                print(f"#{issue} added to project")
+        if item_id:
+            update_status(item_id, status_id)
+        pr_number = job_pr_number(job)
+        if pr_number:
+            pr_item = prs.get(pr_number)
+            if not pr_item:
+                pr_item = add_project_item(f"{repo_url()}/pull/{pr_number}")
+            if pr_item:
+                update_status(pr_item, status_id)
+                print(f"PR #{pr_number} → {stage}")
 
         # Close rejected issues so Done status is accurate
         if stage == "rejected":
             close_rejected_issue(issue)
 
         print(f"#{issue} → {stage}")
+
+    queued = run_gh(["issue", "list", "--label", "factory", "--state", "open",
+                     "--json", "number", "--jq", ".[].number"])
+    for line in (queued or "").splitlines():
+        if not line.strip().isdigit():
+            continue
+        number = int(line.strip())
+        if number in items:
+            continue
+        item_id = add_project_item(f"{repo_url()}/issues/{number}")
+        if item_id:
+            update_status(item_id, STAGE_TO_STATUS["intake"])
+            print(f"#{number} added to project → intake")
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
