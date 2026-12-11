@@ -6,7 +6,15 @@ Usage:
   gate <job-id> --merge    same, as round-N/merge-checks.md (job merge runs it)
 
 The gate runs the main checkout's factory/checks.sh, so a branch can't change
-the checks it is judged by. When Kimchi Remote Workspace credentials are
+the checks it is judged by. After that fast tier passes it also runs the main
+checkout's factory/release-checks.sh — the slow E2E/agentic tier, through the
+same execution path — but only for jobs whose recorded intake surfaces
+include "ui"; non-UI jobs, a missing or comment-only script and a failed fast
+tier each get an explicit skip line in the report instead of silence. The
+release log plus any screenshots or videos the script writes into the round's
+RELEASE_EVIDENCE_DIR are kept under round-N/release/ and summarized in the
+report's "## Release checks" section; a non-zero release exit fails the gate
+exactly like a failed fast check. When Kimchi Remote Workspace credentials are
 configured (KIMCHI_API_KEY, KIMCHI_ORG_ID, KIMCHI_GITHUB_TOKEN_SECRET_ID) the
 checks run in an isolated workspace; otherwise they run locally in the job's
 worktree. It also fails when the branch modifies or deletes a file matching
@@ -30,6 +38,7 @@ REPO = Path(__file__).resolve().parents[2]
 FACTORY = REPO / "factory"
 CONFIG = json.loads((FACTORY / "config.json").read_text())
 CHECKS = FACTORY / "checks.sh"
+RELEASE_CHECKS = FACTORY / "release-checks.sh"
 BRAIN = Path("factory") / "brain.md"
 TAIL = 80
 
@@ -78,12 +87,13 @@ def remote_configured():
     return all(os.environ.get(name) for name in ("KIMCHI_API_KEY", "KIMCHI_ORG_ID"))
 
 
-def run_checks(worktree, log_path, job_id="unknown"):
-    """Run checks remotely when configured, else locally; return code, output, seconds."""
+def run_checks(worktree, log_path, job_id="unknown", script=None, environ=None):
+    """Run a checks script remotely when configured, else locally; return code, output, seconds."""
+    script = CHECKS if script is None else script
     start = time.monotonic()
     if not remote_configured():
         with log_path.open("w") as log:
-            res = subprocess.run(["bash", str(CHECKS)], cwd=worktree,
+            res = subprocess.run(["bash", str(script)], cwd=worktree, env=environ,
                                  capture_output=True, text=True)
             output = res.stdout + res.stderr
             log.write(output)
@@ -95,8 +105,11 @@ def run_checks(worktree, log_path, job_id="unknown"):
             log.write(output)
             log.flush()
 
+        kwargs = {"on_output": write}
+        if environ is not None:
+            kwargs["environ"] = environ
         code, output, _ = workspace.run_checks(
-            worktree, CHECKS, CONFIG["base_branch"], job_id, on_output=write
+            worktree, script, CONFIG["base_branch"], job_id, **kwargs
         )
         previous = "".join(streamed)
         if output.startswith(previous):
@@ -107,6 +120,49 @@ def run_checks(worktree, log_path, job_id="unknown"):
             streamed.clear()
             write(output)
     return code, output, int(time.monotonic() - start)
+
+
+def wants_release_checks(job):
+    """Release checks run only for UI jobs; a missing intake or surfaces key is non-UI."""
+    surfaces = (job.get("intake") or {}).get("surfaces") or []
+    return "ui" in surfaces
+
+
+def release_script_ready():
+    """False when the release script is absent, zero bytes, or only blank lines and # comments."""
+    try:
+        text = RELEASE_CHECKS.read_text()
+    except (OSError, ValueError):
+        return False
+    return any(line.strip() and not line.lstrip().startswith("#")
+               for line in text.splitlines())
+
+
+def release_section(worktree, round_dir, job, job_id, fast_passed):
+    """Build the report's release tier section; return (release exit code or None, text)."""
+    if not fast_passed:
+        return None, "## Release checks\nNot run: fast gate failed\n"
+    if not wants_release_checks(job):
+        return None, "## Release checks\nSkipped: non-UI job\n"
+    if not release_script_ready():
+        return None, "## Release checks\nSkipped: factory/release-checks.sh missing or empty\n"
+    release_dir = round_dir / "release"
+    evidence = release_dir / "evidence"
+    release_dir.mkdir(parents=True, exist_ok=True)
+    evidence.mkdir(parents=True, exist_ok=True)
+    environ = dict(os.environ, RELEASE_EVIDENCE_DIR=str(evidence))
+    code, output, seconds = run_checks(
+        worktree, release_dir / "release-checks.log", job_id,
+        script=RELEASE_CHECKS, environ=environ)
+    files = sorted(path for path in evidence.rglob("*") if path.is_file())
+    listed = ", ".join(f"{path.relative_to(evidence)} ({path.stat().st_size} bytes)"
+                       for path in files) or "none"
+    tail = "\n".join(output.rstrip().splitlines()[-TAIL:])
+    section = (f"## Release checks\n"
+               f"Exit {code} in {seconds}s. Last {TAIL} lines of release/release-checks.log:\n\n"
+               f"```\n{tail}\n```\n\n"
+               f"Evidence in release/evidence/: {listed}\n")
+    return code, section
 
 
 def gate(job_id, merge):
@@ -120,7 +176,9 @@ def gate(job_id, merge):
     brain = brain_changes(worktree)
     name = "merge-checks" if merge else "checks"
     code, log, seconds = run_checks(worktree, round_dir / f"{name}.log", job_id)
-    verdict = "PASS" if code == 0 and not protected and not brain else "FAIL"
+    fast_passed = code == 0 and not protected and not brain
+    release_code, release = release_section(worktree, round_dir, job, job_id, fast_passed)
+    verdict = "PASS" if fast_passed and release_code in (None, 0) else "FAIL"
     tail = "\n".join(log.rstrip().splitlines()[-TAIL:])
     execution = ("Kimchi Remote Workspace" if remote_configured()
                  else "local worktree (remote credentials not configured)")
@@ -139,8 +197,10 @@ def gate(job_id, merge):
         "## Protected paths\n"
         + ("\n".join(f"- {p}" for p in protected) if protected else "None changed.")
         + f"\n\n## checks.sh\nExit {code} in {seconds}s. Last {TAIL} lines of {name}.log:\n\n```\n{tail}\n```\n"
+        + "\n" + release
     )
     print(f"GATE: {verdict} ({job_id} round {job['round']}, checks.sh exit {code} in {seconds}s"
+          + (f", release exit {release_code}" if release_code is not None else "")
           + (f", protected paths changed: {', '.join(protected)}" if protected else "")
           + (f", brain changed: {', '.join(brain)}" if brain else "") + ")")
     sys.exit(0 if verdict == "PASS" else 1)
