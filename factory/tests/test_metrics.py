@@ -1,6 +1,7 @@
 import importlib.util
 from importlib.machinery import SourceFileLoader
 import json
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -38,6 +39,14 @@ class MetricsTests(unittest.TestCase):
 
     def period(self, records, label):
         return next(record for record in records if record["period"] == label)
+
+    def reset_jobs(self):
+        shutil.rmtree(self.jobs)
+        self.jobs.mkdir()
+
+    def write_scores(self, job_id, document, raw=None):
+        path = self.jobs / job_id / "scores.json"
+        path.write_text(raw if raw is not None else json.dumps(document), encoding="utf-8")
 
     def test_throughput_outcomes_and_iso_boundaries(self):
         self.add_job("cross-week", {
@@ -198,6 +207,197 @@ class MetricsTests(unittest.TestCase):
         week = self.period(result["rounds"]["by_week"], "2026-W01")
         self.assertEqual(week["distribution"], {"0": 1, "1": 1, "4": 1})
         self.assertEqual(week["unknown_rounds"], 5)
+
+    def test_unit_economics_mixed_outcomes_and_durations(self):
+        self.add_job("merged-timed", {
+            "stage": "merged", "started": "2026-01-01T00:00:00Z", "ended": "2026-01-02T00:00:00Z",
+            "cost_usd": 6,
+        })
+        self.add_job("merged-untimed", {
+            "stage": "merged", "started": "2026-01-01T06:00:00Z", "cost_usd": 4,
+        })
+        self.add_job("active", {"stage": "build", "started": "2026-01-01T00:00:00Z", "cost_usd": 2})
+        self.add_job("rejected", {
+            "stage": "rejected", "started": "2026-01-01T00:00:00Z", "ended": "2026-01-01T12:00:00Z",
+            "cost_usd": 8,
+        })
+        self.add_job("merged-legacy", {"stage": "merged"})
+
+        result = self.snapshot()
+        all_time = result["unit_economics"]["all_time"]
+        self.assertEqual(all_time["merged_jobs"], 3)
+        self.assertEqual(all_time["total_cost_usd"], 20.0)
+        self.assertEqual(all_time["cost_eligible_jobs"], 4)
+        self.assertEqual(all_time["cost_per_merged_pr"], 20.0 / 3)
+        self.assertEqual(all_time["prs_per_1k_usd"], 1000 * 3 / 20.0)
+        self.assertEqual(all_time["timed_merged_jobs"], 1)
+        self.assertEqual(all_time["agent_hours"], 24.0)
+        self.assertEqual(all_time["agent_hours_per_merged_pr"], 24.0)
+        self.assertIn("whole-pipeline", all_time["basis"])
+        self.assertIn("partial active or waiting", all_time["basis"])
+        self.assertIn("wall-clock", all_time["basis"])
+        self.assertIn("not summed session time", all_time["basis"])
+
+        week = self.period(result["unit_economics"]["by_week"], "2026-W01")
+        self.assertEqual(week["merged_jobs"], 2)
+        self.assertEqual(week["total_cost_usd"], 20.0)
+        self.assertEqual(week["cost_eligible_jobs"], 4)
+        self.assertEqual(week["cost_per_merged_pr"], 10.0)
+        self.assertEqual(week["prs_per_1k_usd"], 100.0)
+        self.assertEqual(week["timed_merged_jobs"], 1)
+        self.assertEqual(week["agent_hours"], 24.0)
+        self.assertEqual(week["agent_hours_per_merged_pr"], 24.0)
+        self.assertEqual((week["week_start"], week["week_end"]), ("2025-12-29", "2026-01-04"))
+        self.assertEqual(len(result["unit_economics"]["by_week"]), 1)
+
+    def test_unit_economics_null_and_zero_rules(self):
+        self.add_job("active", {"stage": "build", "started": "2026-01-01T00:00:00Z", "cost_usd": 5})
+        all_time = self.snapshot()["unit_economics"]["all_time"]
+        self.assertIsNone(all_time["cost_per_merged_pr"])
+        self.assertIsNone(all_time["prs_per_1k_usd"])
+        self.assertIsNone(all_time["agent_hours_per_merged_pr"])
+        self.assertEqual(all_time["merged_jobs"], 0)
+        self.assertEqual(all_time["total_cost_usd"], 5.0)
+        self.assertEqual(all_time["timed_merged_jobs"], 0)
+        self.assertEqual(all_time["agent_hours"], 0.0)
+
+        self.reset_jobs()
+        self.add_job("merged-no-cost", {
+            "stage": "merged", "started": "2026-01-01T00:00:00Z", "ended": "2026-01-02T00:00:00Z"
+        })
+        all_time = self.snapshot()["unit_economics"]["all_time"]
+        self.assertIsNone(all_time["cost_per_merged_pr"])
+        self.assertIsNone(all_time["prs_per_1k_usd"])
+        self.assertEqual(all_time["cost_eligible_jobs"], 0)
+        self.assertEqual(all_time["agent_hours_per_merged_pr"], 24.0)
+
+        self.reset_jobs()
+        self.add_job("merged-zero-cost", {
+            "stage": "merged", "started": "2026-01-01T00:00:00Z", "ended": "2026-01-02T00:00:00Z",
+            "cost_usd": 0,
+        })
+        all_time = self.snapshot()["unit_economics"]["all_time"]
+        self.assertEqual(all_time["cost_per_merged_pr"], 0.0)
+        self.assertIsNot(all_time["cost_per_merged_pr"], None)
+        self.assertIsNone(all_time["prs_per_1k_usd"])
+
+        self.reset_jobs()
+        self.add_job("merged-untimed", {
+            "stage": "merged", "started": "2026-01-01T00:00:00Z", "cost_usd": 3
+        })
+        all_time = self.snapshot()["unit_economics"]["all_time"]
+        self.assertEqual(all_time["cost_per_merged_pr"], 3.0)
+        self.assertEqual(all_time["timed_merged_jobs"], 0)
+        self.assertIsNone(all_time["agent_hours_per_merged_pr"])
+
+        self.reset_jobs()
+        result = self.snapshot()
+        self.assertIsNone(result["unit_economics"]["all_time"]["cost_per_merged_pr"])
+        self.assertIsNone(result["unit_economics"]["all_time"]["prs_per_1k_usd"])
+        self.assertIsNone(result["unit_economics"]["all_time"]["agent_hours_per_merged_pr"])
+        self.assertEqual(result["scoring"]["all_time"]["scored_jobs"], 0)
+        self.assertEqual(result["scoring"]["all_time"]["rubrics"], {})
+        self.assertEqual(result["scoring"]["by_week"], [])
+        for section in ("throughput", "outcomes", "cost_by_complexity", "intervention", "rounds",
+                        "unit_economics", "scoring"):
+            self.assertIn(section, result)
+            self.assertIn("all_time", result[section])
+            self.assertIn("by_week", result[section])
+
+    def test_rounds_mean_round(self):
+        for job_id, value in [("zero", 0), ("one-a", 1), ("one-b", 1), ("four", 4)]:
+            self.add_job(job_id, {"stage": "build", "started": "2026-01-01T00:00:00Z", "round": value})
+        result = self.snapshot()
+        self.assertEqual(result["rounds"]["all_time"]["mean_round"], 1.5)
+        self.assertEqual(self.period(result["rounds"]["by_week"], "2026-W01")["mean_round"], 1.5)
+        self.assertEqual(result["current_week"]["rounds"]["mean_round"], 1.5)
+
+        self.reset_jobs()
+        self.add_job("invalid", {"stage": "build", "started": "2026-01-01T00:00:00Z", "round": -1})
+        result = self.snapshot()
+        self.assertEqual(result["rounds"]["all_time"]["eligible_jobs"], 0)
+        self.assertIsNone(result["rounds"]["all_time"]["mean_round"])
+        self.assertIsNone(result["current_week"]["rounds"]["mean_round"])
+
+    def test_scoring_per_rubric_aggregates_warnings_and_coverage(self):
+        entry = lambda passed, score: {"score": score, "threshold": 0.8, "passed": passed,
+                                       "rationale": "ok", "evidence": [], "model": "judge",
+                                       "scored_at": "2026-01-03T00:00:00Z"}
+        self.add_job("scored-mixed", {
+            "stage": "merged", "started": "2026-01-01T00:00:00Z", "ended": "2026-01-02T00:00:00Z"
+        })
+        self.write_scores("scored-mixed", {
+            "job_id": "scored-mixed", "issue": 61, "scored_at": "2026-01-03T00:00:00Z",
+            "scores": {"efficiency": entry(True, 0.9), "test-quality": entry(False, 0.4)},
+        })
+        self.add_job("scored-efficiency", {"stage": "merged", "started": "2026-01-01T12:00:00Z"})
+        self.write_scores("scored-efficiency", {
+            "job_id": "scored-efficiency", "issue": 61, "scored_at": "2026-01-03T00:00:00Z",
+            "scores": {"efficiency": entry(True, 1.0)},
+        })
+        self.add_job("no-scores", {"stage": "merged", "started": "2026-01-01T00:00:00Z"})
+        self.add_job("malformed-scores", {"stage": "build", "started": "2026-01-01T00:00:00Z"})
+        self.write_scores("malformed-scores", None, raw="{")
+        self.add_job("missing-boolean", {"stage": "build", "started": "2026-01-01T00:00:00Z"})
+        self.write_scores("missing-boolean", {"scores": {"efficiency": {"score": 0.5}}})
+        for index in range(metrics.MAX_WARNING_JOB_IDS + 2):
+            self.add_job(f"unscored-{index:02d}", {"stage": "build", "started": "2026-01-01T00:00:00Z"})
+
+        result = self.snapshot()
+        scoring = result["scoring"]["all_time"]
+        self.assertEqual(scoring["scored_jobs"], 2)
+        self.assertEqual(scoring["rubrics"]["efficiency"], {
+            "passed": 2, "scored": 2, "rate": {"numerator": 2, "denominator": 2, "value": 1.0},
+        })
+        self.assertEqual(scoring["rubrics"]["test-quality"], {
+            "passed": 0, "scored": 1, "rate": {"numerator": 0, "denominator": 1, "value": 0.0},
+        })
+        self.assertIn("unscored jobs are excluded", scoring["basis"])
+        self.assertEqual(len(result["scoring"]["by_week"]), 1)
+        week = self.period(result["scoring"]["by_week"], "2026-W01")
+        self.assertEqual(week["scored_jobs"], 2)
+        self.assertEqual(week["rubrics"]["efficiency"]["scored"], 2)
+        self.assertEqual(week["rubrics"]["test-quality"]["passed"], 0)
+        self.assertEqual(result["coverage"]["scoring"], {"eligible": 2, "excluded": 25})
+        unscored = next(w for w in result["warnings"] if w["code"] == "unscored_jobs")
+        self.assertEqual(unscored["excluded_jobs"], 25)
+        self.assertEqual(len(unscored["job_ids"]), metrics.MAX_WARNING_JOB_IDS)
+        self.assertEqual(unscored["omitted_job_ids"], 5)
+        for job_id in ("no-scores", "malformed-scores", "missing-boolean"):
+            self.assertIn(job_id, unscored["job_ids"])
+        self.assertNotIn("scored-mixed", unscored["job_ids"])
+
+    def test_legacy_merged_job_stays_all_time_only(self):
+        self.add_job("legacy-merged", {"stage": "merged"})
+        self.add_job("scored-legacy", {"stage": "merged"})
+        self.write_scores("scored-legacy", {
+            "job_id": "scored-legacy", "issue": 61, "scored_at": "2026-01-03T00:00:00Z",
+            "scores": {"efficiency": {"score": 0.9, "threshold": 0.8, "passed": True,
+                                      "rationale": "ok", "evidence": [], "model": "judge",
+                                      "scored_at": "2026-01-03T00:00:00Z"}},
+        })
+
+        result = self.snapshot()
+        unit = result["unit_economics"]
+        self.assertEqual(unit["all_time"]["merged_jobs"], 2)
+        self.assertEqual(unit["all_time"]["cost_eligible_jobs"], 0)
+        self.assertIsNone(unit["all_time"]["cost_per_merged_pr"])
+        self.assertIsNone(unit["all_time"]["prs_per_1k_usd"])
+        self.assertEqual(unit["all_time"]["timed_merged_jobs"], 0)
+        self.assertIsNone(unit["all_time"]["agent_hours_per_merged_pr"])
+        self.assertEqual(unit["by_week"], [])
+        scoring = result["scoring"]
+        self.assertEqual(scoring["all_time"]["scored_jobs"], 1)
+        self.assertEqual(scoring["all_time"]["rubrics"]["efficiency"]["passed"], 1)
+        self.assertEqual(scoring["by_week"], [])
+        self.assertEqual(result["coverage"]["scoring"], {"eligible": 1, "excluded": 1})
+        self.assertIsNone(result["current_week"]["rounds"]["mean_round"])
+        self.assertEqual({w["code"] for w in result["warnings"]}, {
+            "invalid_started", "terminal_without_ended", "invalid_cost", "invalid_round",
+            "unscored_jobs", "unreadable_evidence",
+        })
+        unscored = next(w for w in result["warnings"] if w["code"] == "unscored_jobs")
+        self.assertEqual(unscored["job_ids"], ["legacy-merged"])
 
     def test_empty_and_zero_denominators_are_null_without_synthetic_trends(self):
         result = self.snapshot()

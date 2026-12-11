@@ -25,7 +25,16 @@ WARNING_MESSAGES = {
     "invalid_cost": "Jobs with a missing, invalid, negative, or non-finite cost_usd were excluded only from cost aggregates.",
     "invalid_round": "Jobs with a missing, negative, non-integer, or otherwise invalid round are counted as unknown round and excluded from the valid-round distribution.",
     "unreadable_evidence": "Intervention evidence that could not be read was treated as unavailable; other job facts were preserved.",
+    "unscored_jobs": "Jobs without a readable scores.json containing at least one valid rubric entry were excluded only from scoring metrics.",
 }
+
+UNIT_ECONOMICS_BASIS = (
+    "Cost per merged PR divides whole-pipeline API-equivalent cumulative job cost (all retained jobs, "
+    "including rejected and partial active or waiting costs) by merged jobs; agent-hours are wall-clock "
+    "from started to ended including waiting time, not summed session time, and the agent-hours mean "
+    "covers only merged jobs with both valid timestamps."
+)
+SCORING_BASIS = "Per-rubric pass rates over jobs carrying that rubric's score; unscored jobs are excluded."
 
 
 def parse_timestamp(value):
@@ -135,11 +144,64 @@ def finalize_intervention(entry):
 
 def finalize_rounds(distribution, unknown):
     valid = {str(key): distribution[key] for key in sorted(distribution)}
+    eligible = sum(valid.values())
+    mean = math.fsum(key * count for key, count in distribution.items()) / eligible if eligible else None
     return {
-        "eligible_jobs": sum(valid.values()),
+        "eligible_jobs": eligible,
         "unknown_rounds": unknown,
+        "mean_round": mean,
         "distribution": valid,
         "basis": "Current or final recorded round, not completed reviews or rounds to success.",
+    }
+
+
+def finalize_unit_economics(merged_jobs, costs, timed_merged, hours):
+    cost_eligible = len(costs)
+    cost_total = clean_number(math.fsum(costs))
+    agent_hours = clean_number(math.fsum(hours))
+    cost_per_merged = cost_total / merged_jobs if merged_jobs and cost_eligible else None
+    prs_per_1k = 1000 * merged_jobs / cost_total if merged_jobs and cost_total > 0 else None
+    hours_per_merged = agent_hours / timed_merged if timed_merged else None
+    return {
+        "merged_jobs": merged_jobs,
+        "total_cost_usd": cost_total,
+        "cost_eligible_jobs": cost_eligible,
+        "cost_per_merged_pr": clean_number(cost_per_merged) if cost_per_merged is not None else None,
+        "prs_per_1k_usd": clean_number(prs_per_1k) if prs_per_1k is not None else None,
+        "timed_merged_jobs": timed_merged,
+        "agent_hours": agent_hours,
+        "agent_hours_per_merged_pr": clean_number(hours_per_merged) if hours_per_merged is not None else None,
+        "basis": UNIT_ECONOMICS_BASIS,
+    }
+
+
+def finalize_scoring(scored_jobs, rubric_counts):
+    return {
+        "scored_jobs": scored_jobs,
+        "rubrics": {
+            name: {
+                "passed": counts[0],
+                "scored": counts[1],
+                "rate": rate(counts[0], counts[1]),
+            }
+            for name, counts in sorted(rubric_counts.items())
+        },
+        "basis": SCORING_BASIS,
+    }
+
+
+def readable_scores(job_path):
+    """Return the valid rubric entries of a job's scores.json, or an empty dict."""
+    try:
+        document = json.loads((job_path / "scores.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    entries = document.get("scores") if isinstance(document, dict) else None
+    if not isinstance(entries, dict):
+        return {}
+    return {
+        name: entry for name, entry in entries.items()
+        if isinstance(entry, dict) and type(entry.get("passed")) is bool
     }
 
 
@@ -199,6 +261,17 @@ def build_snapshot(jobs_dir, generated_at):
     rounds_weeks = defaultdict(Counter)
     unknown_rounds_weeks = Counter()
     complexity_coverage = {name: 0 for name in COMPLEXITIES}
+    unit_merged_weeks = Counter()
+    unit_cost_all = []
+    unit_cost_weeks = defaultdict(list)
+    timed_merged_all = 0
+    agent_hours_all = []
+    timed_merged_weeks = Counter()
+    agent_hours_weeks = defaultdict(list)
+    scored_all = 0
+    scored_weeks = Counter()
+    scoring_all = defaultdict(lambda: [0, 0])
+    scoring_weeks = defaultdict(lambda: defaultdict(lambda: [0, 0]))
 
     warning_ids = defaultdict(list)
     discovered = 0
@@ -239,6 +312,8 @@ def build_snapshot(jobs_dir, generated_at):
         if terminal:
             if stage == "merged":
                 merged_all += 1
+                if started_week:
+                    unit_merged_weeks[started_week] += 1
             else:
                 rejected_all += 1
             ended = parse_timestamp(job.get("ended"))
@@ -252,6 +327,13 @@ def build_snapshot(jobs_dir, generated_at):
             else:
                 terminal_without_ended += 1
                 warning_ids["terminal_without_ended"].append(job_id)
+            if stage == "merged" and started and ended:
+                hours = (ended - started).total_seconds() / 3600
+                timed_merged_all += 1
+                agent_hours_all.append(hours)
+                if started_week:
+                    timed_merged_weeks[started_week] += 1
+                    agent_hours_weeks[started_week].append(hours)
 
         intake = job.get("intake")
         complexity = intake.get("complexity") if isinstance(intake, dict) else None
@@ -265,10 +347,12 @@ def build_snapshot(jobs_dir, generated_at):
             cost_eligible += 1
             numeric_cost = float(cost)
             cost_all[complexity]["costs"].append(numeric_cost)
+            unit_cost_all.append(numeric_cost)
             if not terminal:
                 cost_all[complexity]["partial_jobs"] += 1
             if started_week:
                 cost_weeks[started_week][complexity]["costs"].append(numeric_cost)
+                unit_cost_weeks[started_week].append(numeric_cost)
                 if not terminal:
                     cost_weeks[started_week][complexity]["partial_jobs"] += 1
         else:
@@ -286,6 +370,22 @@ def build_snapshot(jobs_dir, generated_at):
             warning_ids["invalid_round"].append(job_id)
             if started_week:
                 unknown_rounds_weeks[started_week] += 1
+
+        scored_entries = readable_scores(job_file.parent)
+        if scored_entries:
+            scored_all += 1
+            if started_week:
+                scored_weeks[started_week] += 1
+            for rubric_name, entry in scored_entries.items():
+                passed = 1 if entry["passed"] else 0
+                scoring_all[rubric_name][0] += passed
+                scoring_all[rubric_name][1] += 1
+                if started_week:
+                    cohort = scoring_weeks[started_week][rubric_name]
+                    cohort[0] += passed
+                    cohort[1] += 1
+        else:
+            warning_ids["unscored_jobs"].append(job_id)
 
         intervention = has_intervention(job_file.parent, job, warning_ids["unreadable_evidence"])
         intervention_all["retained_jobs"] += 1
@@ -325,6 +425,7 @@ def build_snapshot(jobs_dir, generated_at):
             "cost": {"eligible": cost_eligible, "excluded": readable - cost_eligible},
             "intervention": {"eligible": readable, "excluded": 0},
             "round": {"eligible": round_eligible, "excluded": readable - round_eligible, "unknown": readable - round_eligible},
+            "scoring": {"eligible": scored_all, "excluded": readable - scored_all},
         },
         "warnings": [warning(code, warning_ids[code]) for code in sorted(warning_ids)],
         "throughput": {
@@ -363,6 +464,22 @@ def build_snapshot(jobs_dir, generated_at):
             "all_time": finalize_rounds(rounds_all, unknown_rounds_all),
             "by_week": [
                 period_record(week, **finalize_rounds(rounds_weeks[week], unknown_rounds_weeks[week]))
+                for week in started_cohort_periods
+            ],
+        },
+        "unit_economics": {
+            "all_time": finalize_unit_economics(merged_all, unit_cost_all, timed_merged_all, agent_hours_all),
+            "by_week": [
+                period_record(week, **finalize_unit_economics(
+                    unit_merged_weeks[week], unit_cost_weeks[week],
+                    timed_merged_weeks[week], agent_hours_weeks[week]))
+                for week in started_cohort_periods
+            ],
+        },
+        "scoring": {
+            "all_time": finalize_scoring(scored_all, scoring_all),
+            "by_week": [
+                period_record(week, **finalize_scoring(scored_weeks[week], scoring_weeks[week]))
                 for week in started_cohort_periods
             ],
         },
