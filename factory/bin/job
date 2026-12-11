@@ -519,7 +519,10 @@ def transcript_usage_file(path, controlled, needle):
     usage_by_message = {}
     for number, entry in entries:
         msg = entry.get("message")
-        if (entry.get("type") == "assistant" and isinstance(msg, dict)
+        is_assistant = (entry.get("type") == "assistant"
+                        or (entry.get("type") == "message" and isinstance(msg, dict)
+                            and msg.get("role") == "assistant"))
+        if (is_assistant and isinstance(msg, dict)
                 and isinstance(msg.get("usage"), dict) and msg["usage"]):
             message_id = msg.get("responseId") or msg.get("id") or f"line-{number}"
             usage_by_message[message_id] = (msg.get("model"), msg["usage"])

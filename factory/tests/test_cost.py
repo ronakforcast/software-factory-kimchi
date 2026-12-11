@@ -36,7 +36,7 @@ class ControlledSessionCostTest(unittest.TestCase):
         self.job = {"id": "008-progress"}
         self.patches = [
             mock.patch.object(job_module, "JOBS", self.jobs),
-            mock.patch.object(job_module, "transcripts_dir", return_value=self.global_transcripts),
+            mock.patch.object(job_module, "transcripts_dirs", return_value=[self.global_transcripts]),
         ]
         for patch in self.patches:
             patch.start()
@@ -65,6 +65,38 @@ class ControlledSessionCostTest(unittest.TestCase):
         self.controlled_fixture()
         self.assertEqual(job_module.cost_usd(self.job), 12.00)
         self.assertEqual(job_module.transcript_usage(self.job), (12.00, 2_002_000))
+
+    def test_kimchi_message_usage_contributes_cost_and_dedupes_response_id(self):
+        usage = {
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "responseId": "classifier-response",
+                "model": "kimchi-dev/glm-5.3-flash",
+                "usage": {
+                    "input": 1_000_000,
+                    "output": 1_000_000,
+                    "cacheRead": 1_000_000,
+                    "cacheWrite": 2_000_000,
+                },
+            },
+        }
+        self.write_jsonl(self.sessions / "session.jsonl", [
+            usage,
+            usage,
+            {
+                "type": "message",
+                "message": {
+                    "role": "user",
+                    "responseId": "user-response",
+                    "model": "kimchi-dev/glm-5.3-flash",
+                    "usage": {"input": 1_000_000, "output": 1_000_000},
+                },
+            },
+        ])
+        # $0.50/M input + $2.50/M output + $0.05/M read + $0.625/M write.
+        self.assertEqual(job_module.cost_usd(self.job), 4.30)
+        self.assertEqual(job_module.transcript_usage(self.job), (4.30, 5_000_000))
 
     def test_controlled_and_legacy_sources_coexist_without_double_counting(self):
         self.controlled_fixture()
