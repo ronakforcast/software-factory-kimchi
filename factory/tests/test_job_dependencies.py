@@ -59,7 +59,7 @@ class DependencyTestCase(unittest.TestCase):
 
         jobs_path = mock.Mock()
         jobs_path.iterdir.return_value = []
-        directory = mock.Mock()
+        directory = mock.MagicMock()
         output = io.StringIO()
         errors = io.StringIO()
         with mock.patch.object(job, "all_jobs", return_value=list(jobs)), \
