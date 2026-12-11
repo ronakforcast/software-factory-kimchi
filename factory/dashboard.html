@@ -461,8 +461,12 @@ function fermentLine(job) {
 
 function routingLine(job) {
   const execution = job.execution
-  if (!execution || !execution.size || !execution.requested || !execution.actual) return ''
-  const transition = `${execution.size} ${execution.requested}→${execution.actual}`
+  if (!execution) return ''
+  const classified = !!(execution.size && execution.requested && execution.actual)
+  if (!classified && !execution.fallback_reason) return ''
+  const transition = classified
+    ? `${execution.size} ${execution.requested}→${execution.actual}`
+    : `unclassified → ${execution.actual || 'local'}`
   const reason = execution.fallback_reason ? `<span> · ${esc(execution.fallback_reason)}</span>` : ''
   return `<div class="ferment routing"><strong>Routing</strong><span>${esc(transition)}</span>${reason}</div>`
 }

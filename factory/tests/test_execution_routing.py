@@ -417,6 +417,31 @@ console.log('escaped ordinary and Running now shared-card routing; partial jobs 
         self.assertIn("function card(job, rounds, runningNow = false)", html)
         self.assertIn("map((job) => card(job, [], true))", html)
 
+    def test_classifier_failure_renders_unclassified_local_reason_in_both_layouts(self):
+        html = (ROOT / "factory" / "dashboard.html").read_text()
+        esc_source = re.search(r"const esc = .*?\n.*?\n", html).group(0)
+        routing_source = re.search(r"function routingLine\(job\) \{.*?\n}", html, re.S).group(0)
+        script = esc_source + "\n" + routing_source + r"""
+const assert = require('assert')
+const reason = 'classifier exited 1: <boom> & "quoted"'
+const failure = {execution: {size: null, requested: null, actual: 'local', fallback_reason: reason, classifier_model: 'model'}}
+const line = routingLine(failure)
+assert(line.includes('unclassified → local'))
+assert(line.includes('&lt;boom&gt; &amp; &quot;quoted&quot;'))
+assert(!line.includes('<boom'))
+assert(!routingLine({execution: {size: 'large', requested: 'remote', actual: 'local'}}).includes('unclassified'))
+assert.strictEqual(routingLine({execution: {size: null, requested: null, actual: 'local', fallback_reason: null}}), '')
+assert.strictEqual(routingLine({execution: {size: 'large'}}), '')
+console.log('classifier failure rendered as unclassified → local with escaped reason; legacy jobs omitted')
+"""
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("unclassified → local", result.stdout)
+        # Column and Running now cards share the single routing line in card().
+        self.assertEqual(html.count("${routingLine(job)}"), 1)
+        self.assertIn("function card(job, rounds, runningNow = false)", html)
+        self.assertIn("map((job) => card(job, [], true))", html)
+
 
 if __name__ == "__main__":
     unittest.main()
