@@ -31,7 +31,7 @@ import subprocess
 import sys
 import time
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -40,6 +40,7 @@ JOBS = FACTORY / "jobs"
 BIN = FACTORY / "bin"
 CONFIG = json.loads((FACTORY / "config.json").read_text())
 RETRIES = FACTORY / "retries.json"
+BUDGET = FACTORY / "budget.json"
 LABELS = CONFIG["labels"]
 BASE = CONFIG["base_branch"]
 MARKER = "<!-- factory -->"
@@ -81,8 +82,12 @@ def die(msg, code=1):
     sys.exit(code)
 
 
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
 def now():
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def run(cmd, cwd=REPO, check=True):
@@ -556,6 +561,96 @@ def sync_and_publish(job):
     return job
 
 
+# ---- Budgets ---------------------------------------------------------------
+
+
+def load_budget():
+    if not BUDGET.exists():
+        return {"alert_at": 0.8}
+    budget = json.loads(BUDGET.read_text())
+    if budget.get("alert_at") is None:
+        budget["alert_at"] = 0.8
+    return budget
+
+
+def parse_timestamp(value):
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed.astimezone(timezone.utc)
+
+
+def daily_reset(current):
+    return (current + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def weekly_reset(current):
+    monday = (current - timedelta(days=current.weekday())).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    return monday + timedelta(days=7)
+
+
+def budget_spend(jobs, current=None):
+    current = current or utc_now()
+    day_start = current.replace(hour=0, minute=0, second=0, microsecond=0)
+    week_start = weekly_reset(current) - timedelta(days=7)
+    daily = weekly = 0.0
+    for job in jobs:
+        started = parse_timestamp(job["started"])
+        cost = job["cost_usd"]
+        if day_start <= started < day_start + timedelta(days=1):
+            daily += cost
+        if week_start <= started < weekly_reset(current):
+            weekly += cost
+    return {"daily": daily, "weekly": weekly}
+
+
+def timestamp(value):
+    return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def factory_exhaustion(jobs, budget=None, current=None):
+    budget = budget or load_budget()
+    if all(budget.get(name + "_usd") is None for name in ("daily", "weekly")):
+        return None
+    current = current or utc_now()
+    spend = budget_spend(jobs, current)
+    resets = {"daily": daily_reset(current), "weekly": weekly_reset(current)}
+    exhausted = [{"name": name, "spend": spend[name], "limit": budget[name + "_usd"],
+                  "reset": resets[name]}
+                 for name in ("daily", "weekly")
+                 if budget.get(name + "_usd") is not None
+                 and spend[name] >= budget[name + "_usd"]]
+    return min(exhausted, key=lambda b: (b["reset"], b["name"])) if exhausted else None
+
+
+def exhaustion_note(exhausted):
+    return (f"{exhausted['name']} budget exhausted: spend ${exhausted['spend']:.2f} "
+            f"of ${exhausted['limit']:.2f}; UTC reset {timestamp(exhausted['reset'])}")
+
+
+def require_factory_admission(job=None):
+    jobs = all_jobs()
+    if job:
+        jobs = [job if j["id"] == job["id"] else j for j in jobs]
+    exhausted = factory_exhaustion(jobs)
+    require(not exhausted, exhaustion_note(exhausted) if exhausted else "")
+
+
+def budget_warnings(jobs, budget=None, current=None):
+    budget = budget or load_budget()
+    if all(budget.get(name + "_usd") is None for name in ("daily", "weekly")):
+        return []
+    current = current or utc_now()
+    spend = budget_spend(jobs, current)
+    warnings = []
+    for name in ("daily", "weekly"):
+        limit = budget.get(name + "_usd")
+        if limit is not None and spend[name] >= budget["alert_at"] * limit:
+            percentage = spend[name] / limit * 100 if limit else float("inf")
+            warnings.append(f"BUDGET WARNING: {name} spend ${spend[name]:.2f} "
+                            f"of ${limit:.2f} ({percentage:.1f}%)")
+    return warnings
+
+
 # ---- Transitions -----------------------------------------------------------
 
 
@@ -593,19 +688,27 @@ def next_round(job):
     job["retry_active"] = {}
 
 
-def advance(job, stage, execution_exhaustion=False):
+def advance(job, stage, execution_exhaustion=False, budget_stop=False):
     old = job["stage"]
     exhausted = execution_exhaustion and stage == "needs-human" and old in RETRY_STAGES
     require(exhausted or stage in TRANSITIONS.get(old, set())
-            or (stage == "merged" and old not in TERMINAL),
+            or (stage == "merged" and old not in TERMINAL)
+            or (budget_stop and stage == "needs-human" and old not in TERMINAL | WAITING),
             f"{job['id']}: {old} → {stage} is not a legal transition")
     d = job_dir(job["id"])
     decision = header(d / "intake.md").get("DECISION") if (d / "intake.md").exists() else None
     intake_body = lambda: "\n".join((d / "intake.md").read_text().split("\n\n", 1)[1:]).strip()
 
+    if old == "needs-info" and stage == "intake":
+        require_factory_admission(job)
+
     if execution_exhaustion:
         # cmd_retry already wrote decision.md and saved the exhausted history.
         pass
+
+    elif stage == "needs-human" and budget_stop:
+        pass
+
     elif stage == "merged":
         require(job["pr"] and pr_state(job) == "MERGED", "the PR isn't merged")
         if old == "needs-human":
@@ -915,6 +1018,30 @@ class DependencyEvaluator:
         refs = ", ".join(f"#{n} (rejected)" if rejected else f"#{n}"
                           for n, rejected in blockers)
         return f"waiting on {refs}"
+def per_job_overrun(job, budget=None):
+    budget = budget or load_budget()
+    limit = budget.get("per_job_usd")
+    if limit is None or job["cost_usd"] <= limit:
+        return None
+    return (f"{job['id']}: cost ${job['cost_usd']:.2f} exceeds per_job_usd ${limit:.2f}; "
+            "raise per_job_usd above the refreshed cost or reject the job")
+
+
+def stop_over_budget(job):
+    """Escalate active work after its cost has been refreshed."""
+    why = per_job_overrun(job)
+    if not why or job["stage"] in TERMINAL | WAITING:
+        return False
+    escalate(job, f"Cost budget exceeded. Actual cost is ${job['cost_usd']:.2f}, "
+                  f"above the configured per_job_usd limit of ${load_budget()['per_job_usd']:.2f}. "
+                  "The operator must raise per_job_usd above the refreshed cost or reject the job.")
+    advance(job, "needs-human", budget_stop=True)
+    return True
+
+
+def require_per_job_continuation(job):
+    why = per_job_overrun(job)
+    require(not why, why or "")
 
 
 # ---- Commands --------------------------------------------------------------
@@ -930,6 +1057,7 @@ def cmd_create(number):
     if existing:
         die(f"issue #{number} already has job {existing[0]['id']} ({existing[0]['stage']})")
     try:
+        require_factory_admission()
         require_slot(None)
     except Refused as e:
         die(str(e))
@@ -973,9 +1101,16 @@ def cmd_queue():
     concurrency slots; the rest show as `hold` until a running job finishes."""
     jobs = {j["issue"]: j for j in all_jobs()}
     # A job is done once its PR is merged on GitHub, which also closes the issue.
+    budget = load_budget()
+    refresh = any(budget.get(key) is not None
+                  for key in ("per_job_usd", "daily_usd", "weekly_usd"))
     for j in jobs.values():
         if j["stage"] not in TERMINAL and j["pr"] and pr_state(j) == "MERGED":
             save(advance(sync(j), "merged"))
+        elif refresh and j["stage"] not in TERMINAL | WAITING:
+            sync(j)
+            stop_over_budget(j)
+            save(j)
     issues = gh_json("issue", "list", "--label", LABELS["queue"], "--state", "open",
                      "--limit", "200", "--json", "number,title,body")
     dependencies = DependencyEvaluator(issues, jobs)
@@ -1010,26 +1145,35 @@ def cmd_queue():
     # Jobs already in a running stage hold a slot whether or not an agent is on them.
     slots = CONCURRENCY - len(running(jobs.values()))
     rows = list(running_rows)
+    exhausted = factory_exhaustion(list(jobs.values()))
     for row in replied_rows + new_rows:
-        if slots > 0:
+        if exhausted:
+            rows.append(("hold",) + row[1:4] + (exhaustion_note(exhausted),))
+        elif slots > 0:
             rows.append(row)
             slots -= 1
         else:
             rows.append(("hold",) + row[1:4] + (f"concurrency {CONCURRENCY} reached",))
     for row in rows + other_rows:
         print("\t".join(str(c) for c in row))
+    for warning in budget_warnings(list(jobs.values())):
+        print(warning)
 
 
 def cmd_merge(job):
     sync(job)
+    if job["pr"] and pr_state(job) == "MERGED":
+        save(advance(job, "merged"))
+        print(f"{job['id']}: merged PR #{job['pr']}")
+        return
+    if stop_over_budget(job):
+        save(job)
+        raise Refused(per_job_overrun(job))
+    require_per_job_continuation(job)
     if job["stage"] == "approve":
         save(advance(job, "merging"))
     if job["stage"] != "merging":
         die(f"{job['id']} is in {job['stage']}, not approve or merging")
-    if job["pr"] and pr_state(job) == "MERGED":
-        save(advance(sync(job), "merged"))
-        print(f"{job['id']}: merged PR #{job['pr']}")
-        return
 
     def fail(why):
         escalate(job, why)
@@ -1061,6 +1205,8 @@ def cmd_merge(job):
 
 
 def cmd_feedback(job, text):
+    sync(job)
+    require_per_job_continuation(job)
     if job["stage"] != "needs-human":
         die(f"{job['id']} is in {job['stage']}, not needs-human")
     if not text.strip():
@@ -1068,7 +1214,7 @@ def cmd_feedback(job, text):
     d = job_dir(job["id"])
     k = len(list(d.glob("feedback-*.md"))) + 1
     (d / f"feedback-{k}.md").write_text(f"# Feedback {k}\n\nFrom @{operator()} after the job escalated.\n\n{text.strip()}\n")
-    save(advance(sync(job), "build"))
+    save(advance(job, "build"))
     print(f"{job['id']}: feedback-{k}.md, round {job['round']}")
 
 
@@ -1151,6 +1297,12 @@ def cmd_summary(args):
     for r in rows:
         print("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
     print(f"total ${sum(j['cost_usd'] for j in jobs):.2f} (API-equivalent, factory agents only)")
+    budget_jobs = all_jobs() if args else jobs
+    if args:
+        budget_jobs = [next((j for j in jobs if j["id"] == other["id"]), other)
+                       for other in budget_jobs]
+    for warning in budget_warnings(budget_jobs):
+        print(warning)
 
 
 def main(argv):
@@ -1164,7 +1316,13 @@ def main(argv):
         elif cmd == "create" and len(args) == 1 and args[0].isdigit():
             cmd_create(args[0])
         elif cmd == "advance" and len(args) == 2:
-            job = advance(sync(resolve(args[0])), args[1])
+            job = sync(resolve(args[0]))
+            if args[1] not in TERMINAL:
+                if stop_over_budget(job):
+                    save(job)
+                    raise Refused(per_job_overrun(job))
+                require_per_job_continuation(job)
+            job = advance(job, args[1])
             save(sync(job))
             print(f"{job['id']}: {job['stage']} (round {job['round']})")
         elif cmd == "retry" and args:
@@ -1180,7 +1338,11 @@ def main(argv):
         elif cmd == "watch" and len(args) == 1:
             cmd_watch(args[0])
         elif cmd == "sync" and len(args) == 1:
-            job = sync_and_publish(resolve(args[0]))
+            job = sync(resolve(args[0]))
+            stop_over_budget(job)
+            publish_cost(job)
+            publish_progress(job)
+            save(job)
             reviews = " ".join(f"{k}:{v}" for k, v in job["reviews"].items())
             print(f"{job['id']}: {job['stage']} round {job['round']} gate {job['gate'] or '-'} {reviews}".rstrip())
         elif cmd == "summary":
