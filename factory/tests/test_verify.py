@@ -262,6 +262,90 @@ class VerifyTests(unittest.TestCase):
         advanced = job_script.advance(approval, "merging")
         self.assertEqual(advanced["stage"], "merging")
 
+    def test_criteria_results_reviews_verify_like_legacy_artifacts(self):
+        criteria = (
+            "## criteria_results\n"
+            "| Criterion | Result | Evidence |\n"
+            "| --- | --- | --- |\n"
+            "| AC1: independent inputs | PASS | reviewer-code.md read list names spec.md, diff, checks.md |\n"
+            "| AC2: per-criterion evidence | PASS | template has one criteria_results table |\n"
+            "| AC3: verdict semantics | PASS | test_verify.py covers both artifact forms |\n"
+        )
+        failing_row = criteria.replace(
+            "| AC3: verdict semantics | PASS |", "| AC3: verdict semantics | FAIL |")
+        forms = {
+            "legacy-pass": "VERDICT: PASS\n\nLooks good.\n",
+            "legacy-changes": "VERDICT: CHANGES\n\nFix this.\n",
+            "current-pass": (
+                "VERDICT: PASS\n\n## Summary\n- Judged from the spec, diff and gate output.\n\n"
+                f"{criteria}\n## Findings\nNone.\n"
+            ),
+            "current-changes": (
+                "VERDICT: CHANGES\n\n## Summary\n- One criterion is unmet.\n\n"
+                f"{failing_row}\n## Findings\n1. factory/tests/test_verify.py:1 unmet criterion\n"
+            ),
+        }
+        for name, text in forms.items():
+            with self.subTest(form=name):
+                job = self.make_job(f"010-{name}")
+                self.write_review(job, "code", text)
+                self.write_review(job, "ux", text)
+                self.assertEqual(self.verify(job)[0], 0)
+                expected = "CHANGES" if name.endswith("changes") else "PASS"
+                self.assertEqual(job_script.sync(job)["reviews"],
+                                 {"code": expected, "ux": expected})
+                job_script.check_reviews_done(job)
+                self.assertEqual(job["reviews"], {"code": expected, "ux": expected})
+
+        all_pass = self.make_job("011-current-all-pass")
+        passing = ("VERDICT: PASS\n\n## Summary\n- Every criterion holds.\n\n"
+                   f"{criteria}\n## Findings\nNone.\n")
+        self.write_review(all_pass, "code", passing)
+        self.write_review(all_pass, "ux", passing)
+        job_script.save(job_script.advance(all_pass, "approve"))
+        self.assertEqual(self.saved(all_pass)["stage"], "approve")
+
+        any_fail = self.make_job("012-current-any-fail")
+        changes = ("VERDICT: CHANGES\n\n## Summary\n- One criterion is unmet.\n\n"
+                   f"{failing_row}\n## Findings\n1. factory/tests/test_verify.py:1 unmet criterion\n")
+        self.write_review(any_fail, "code", changes)
+        self.write_review(any_fail, "ux", changes)
+        job_script.save(job_script.advance(any_fail, "build"))
+        self.assertEqual((self.saved(any_fail)["stage"], self.saved(any_fail)["round"]),
+                         ("build", 2))
+
+    def test_malformed_first_line_rejected_even_with_criteria_results(self):
+        criteria = (
+            "## criteria_results\n"
+            "| Criterion | Result | Evidence |\n"
+            "| --- | --- | --- |\n"
+            "| AC1: independent inputs | PASS | reviewer-code.md read list names spec.md, diff, checks.md |\n"
+            "| AC2: per-criterion evidence | PASS | template has one criteria_results table |\n"
+        )
+        job = self.make_job()
+        text = ("VERDICT:PASS\n\n## Summary\n- Independent check.\n\n"
+                f"{criteria}\n## Findings\nNone.\n")
+        self.write_review(job, "code", text)
+        self.write_review(job, "ux", text)
+
+        status, _, stderr = self.verify(job)
+        self.assertEqual(status, 1)
+        for reviewer in ("code", "ux"):
+            self.assertIn(
+                f"round-1/review-{reviewer}.md: invalid first line 'VERDICT:PASS'", stderr)
+        self.assertIn("expected 'VERDICT: PASS' or 'VERDICT: CHANGES'", stderr)
+
+        job_script.sync(job)
+        self.assertEqual(job["reviews"], {"code": "invalid", "ux": "invalid"})
+        with self.assertRaisesRegex(job_script.Refused,
+                                    "round-1/review-code.md: invalid first line"):
+            job_script.check_reviews_done(job)
+        with self.assertRaisesRegex(job_script.Refused,
+                                    "round-1/review-code.md: invalid first line"):
+            job_script.advance(job, "approve")
+        self.assertEqual(job["stage"], "review")
+        self.assert_no_external_effects()
+
     def test_reviewer_recovers_after_one_artifact_resume(self):
         job = self.make_job(round=2)
         ux = self.write_review(job, "ux", "VERDICT: PASS\n\nPreserve me.\n")
