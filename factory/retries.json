@@ -1,0 +1,12 @@
+{
+  "initial_delay_seconds": 60,
+  "stages": {
+    "intake": { "max_retries": 3 },
+    "spec": { "max_retries": 3 },
+    "build": { "max_retries": 3 },
+    "gate": { "max_retries": 3 },
+    "review": { "max_retries": 3 },
+    "approve": { "max_retries": 3 },
+    "merging": { "max_retries": 3 }
+  }
+}
