@@ -219,6 +219,21 @@ def save(job):
     tmp.replace(path)
 
 
+def publish_board(job):
+    """Best-effort board sync after a real job changes stage.
+
+    board-sync is a separate GitHub-facing script; never let a board outage
+    fail a factory transition. Test job dirs are ignored.
+    """
+    if not (REPO / "factory" / "jobs" / job["id"] / "job.json").exists():
+        return
+    subprocess.run(
+        [str(BIN / "board-sync"), job["id"]],
+        cwd=REPO, check=False,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
 def all_jobs():
     if not JOBS.exists():
         return []
@@ -1217,12 +1232,15 @@ def apply_approval_decision(job):
 
 def sync_and_publish(job):
     """Persist derived local state even when either remote publication fails."""
+    previous_stage = job["stage"]
     job = sync(job)
     job = apply_approval_decision(job)
     sync_teleport(job)
     publish_cost(job)
     publish_progress(job)
     save(job)
+    if job["stage"] != previous_stage:
+        publish_board(job)
     return job
 
 
@@ -1660,6 +1678,7 @@ def cmd_retry(job, stage, target, error, artifact=False):
                   f"The initial execution and {maximum} allowed retries failed.\n\nFinal error: {error}")
     escalate(job, reason)
     save(advance(job, "needs-human", execution_exhaustion=True))
+    publish_board(job)
     kind = " artifact" if artifact else ""
     print(f"EXHAUSTED: {job['id']} {stage}{where}{kind} after {maximum} retries: {error}")
 
@@ -1848,6 +1867,7 @@ def cmd_create(number):
     JOBS.joinpath(job_id, "sessions").mkdir()
     write_issue_md(job)
     save(job)
+    publish_board(job)
     print(job_id)
 
 
@@ -1926,10 +1946,12 @@ def cmd_queue():
     for j in jobs.values():
         if j["stage"] not in TERMINAL and j["pr"] and pr_state(j) == "MERGED":
             save(advance(sync(j), "merged"))
+            publish_board(j)
         elif refresh and j["stage"] not in TERMINAL | WAITING:
             sync(j)
             stop_over_budget(j)
             save(j)
+            publish_board(j)
     issues = list_factory_issues()
     dependencies = DependencyEvaluator(issues, jobs)
     open_numbers = {i["number"] for i in issues}
@@ -1993,20 +2015,24 @@ def cmd_merge(job):
     sync(job)
     if job["pr"] and pr_state(job) == "MERGED":
         save(advance(job, "merged"))
+        publish_board(job)
         print(f"{job['id']}: merged PR #{job['pr']}")
         return
     if stop_over_budget(job):
         save(job)
+        publish_board(job)
         raise Refused(per_job_overrun(job))
     require_per_job_continuation(job)
     if job["stage"] == "approve":
         save(advance(job, "merging"))
+        publish_board(job)
     if job["stage"] != "merging":
         die(f"{job['id']} is in {job['stage']}, not approve or merging")
 
     def fail(why):
         escalate(job, why)
         save(advance(sync(job), "needs-human"))
+        publish_board(job)
         print(f"{job['id']}: needs-human: {why.splitlines()[0]}")
 
     git(job, "fetch", "origin", BASE)
@@ -2030,6 +2056,7 @@ def cmd_merge(job):
     # GitHub may already have deleted the branch on merge.
     run(["git", "push", "origin", "--delete", job["branch"]], check=False)
     save(advance(sync(job), "merged"))
+    publish_board(job)
     print(f"{job['id']}: merged PR #{job['pr']}")
 
 
@@ -2044,6 +2071,7 @@ def cmd_feedback(job, text):
     k = len(list(d.glob("feedback-*.md"))) + 1
     (d / f"feedback-{k}.md").write_text(f"# Feedback {k}\n\nFrom @{operator()} after the job escalated.\n\n{text.strip()}\n")
     save(advance(job, "build"))
+    publish_board(job)
     print(f"{job['id']}: feedback-{k}.md, round {job['round']}")
 
 
@@ -2054,6 +2082,7 @@ def cmd_reject(job, text):
         die("no reason on stdin")
     (job_dir(job["id"]) / "rejection.md").write_text(f"REJECTED\n\nBy @{operator()} while the job was {job['stage']}.\n\n{text.strip()}\n")
     save(advance(sync(job), "rejected"))
+    publish_board(job)
     print(f"{job['id']}: rejected")
 
 
@@ -2395,6 +2424,7 @@ def main(argv):
                 require_per_job_continuation(job)
             job = advance(job, args[1])
             save(sync(job))
+            publish_board(job)
             print(f"{job['id']}: {job['stage']} (round {job['round']})")
         elif cmd == "verify" and args:
             cmd_verify_args(args)
@@ -2424,6 +2454,7 @@ def main(argv):
             publish_cost(job)
             publish_progress(job)
             save(job)
+            publish_board(job)
             reviews = " ".join(f"{k}:{v}" for k, v in job["reviews"].items())
             print(f"{job['id']}: {job['stage']} round {job['round']} gate {job['gate'] or '-'} {reviews}".rstrip())
         elif cmd == "score":
