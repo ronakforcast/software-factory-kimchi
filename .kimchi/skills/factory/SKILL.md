@@ -578,9 +578,13 @@ moving to `needs-human` without another approver or a build-round increment.
 Read a valid `decision.md`'s first line:
 
 - `APPROVE`: `factory/bin/job merge <id>`. It syncs the branch with the base,
-  runs the gate again, pushes, and merges the PR, ending in `merged`. Exit 2
-  uses the shared failure procedure with stage `merging`. A merge conflict or
-  post-sync gate FAIL still moves immediately to `needs-human` and says why.
+  runs the gate again, pushes, and squash-merges the PR with exactly one
+  `Factory-Merged-PR` and one `Factory-Merged-Issue` trailer from job state,
+  ending in `merged`. These trailers atomically distinguish factory-command
+  merges for rollback attribution; never replace them with untrusted PR text.
+  Exit 2 uses the shared failure procedure with stage `merging`. A merge
+  conflict or post-sync gate FAIL still moves immediately to `needs-human`
+  and says why.
 - `ESCALATE`: `factory/bin/job advance <id> needs-human`. It marks the PR ready,
   posts the decision on it and labels the issue `factory:needs-human`.
 
@@ -588,7 +592,26 @@ A job is finished for this run when it reaches `merged`, `rejected`,
 `no-change`, `needs-info` or `needs-human`.
 
 A person can merge a job's PR by hand at any stage. `factory/bin/job queue`
-then moves the job to `merged`; stop any agents still running for it.
+then moves the job to `merged`; stop any agents still running for it. Manual
+merges have no factory attribution trailers and are deliberately excluded
+from automatic rollback.
+
+Post-merge monitoring is independent of the watcher. **Factory Main CI**
+(`.github/workflows/factory-main-checks.yml`) runs canonical checks with only
+`contents: read` on every `main` push. A separate write-capable
+`factory-rollback.yml` handles only failed `main` push runs with exact,
+PR/issue-validated factory trailers. `factory/rollback.json` defaults
+`monitoring_window_minutes` to 10; PR `mergedAt` to workflow `updated_at` is an
+inclusive window, late/negative intervals are no-ops, and invalid settings fail
+closed. `factory/bin/rollback` creates or reuses deterministic
+`factory/revert-<full SHA>` and one marked comment thread on each original
+target, reopens and labels the issue `factory:reverted`, and never overwrites
+unexpected work. Revert PRs always require human review and are never
+auto-merged. Incomplete rollbacks publish diagnostics and apply
+`factory:needs-human`. Idle filters include manual/unrelated commits,
+non-factory/non-push/non-main runs, and all non-`failure` conclusions. README
+documents the required Actions token permissions, repository settings, label
+setup, and operational details.
 
 ## /factory run
 

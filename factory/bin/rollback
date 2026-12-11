@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""Create a human-reviewed revert PR for an eligible factory merge CI failure.
+
+Read a workflow_run event from GITHUB_EVENT_PATH (or an optional path argument).
+All GitHub and git operations use literal subprocess argument lists. This helper
+never pushes to main, force-pushes, merges a revert, or enables auto-merge.
+"""
+
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+FACTORY = REPO / "factory"
+ROLLBACK_CONFIG = FACTORY / "rollback.json"
+CONFIG = json.loads((FACTORY / "config.json").read_text())
+BASE = CONFIG["base_branch"]
+MERGE_METHOD = CONFIG["merge_method"]
+WORKFLOW_NAME = "Factory Main CI"
+REVERTED_LABEL = "factory:reverted"
+NEEDS_HUMAN_LABEL = CONFIG["labels"]["needs_human"]
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+TRAILER_RE = re.compile(r"^Factory-Merged-(PR|Issue): ([1-9][0-9]*)$")
+
+
+class RollbackError(Exception):
+    """An eligible factory rollback could not be completed safely."""
+
+
+class AttributionError(RollbackError):
+    """The merge commit does not contain valid factory attribution."""
+
+
+def redacted(message):
+    text = str(message)
+    for name in ("GH_TOKEN", "GITHUB_TOKEN"):
+        value = os.environ.get(name)
+        if value:
+            text = text.replace(value, "<redacted>")
+    return text[:4000]
+
+
+def run(cmd, cwd=REPO, check=True):
+    try:
+        result = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    except OSError as error:
+        raise RollbackError(f"`{cmd[0]}` could not run: {redacted(error)}") from error
+    if check and result.returncode != 0:
+        detail = redacted(result.stderr or result.stdout).strip()
+        raise RollbackError(f"`{' '.join(cmd)}` failed: {detail}")
+    return result
+
+
+def gh(*args):
+    return run(["gh", *args]).stdout
+
+
+def gh_json(*args):
+    try:
+        return json.loads(gh(*args))
+    except (TypeError, ValueError) as error:
+        raise RollbackError(f"GitHub returned invalid JSON for {' '.join(args)}") from error
+
+
+def git(*args, check=True):
+    return run(["git", *args], check=check)
+
+
+def eligible_run(event):
+    """Apply the safety filters independently of the Actions job condition."""
+    if event.get("action") != "completed":
+        return None
+    data = event.get("workflow_run")
+    if not isinstance(data, dict):
+        return None
+    if data.get("name") != WORKFLOW_NAME:
+        return None
+    if data.get("event") != "push" or data.get("head_branch") != BASE:
+        return None
+    if data.get("conclusion") != "failure":
+        return None
+    return data
+
+
+def load_monitoring_window(path=None):
+    """Return a positive finite window; never silently substitute a default."""
+    path = path or ROLLBACK_CONFIG
+    try:
+        settings = json.loads(path.read_text())
+        if not isinstance(settings, dict):
+            raise ValueError("configuration is not an object")
+        value = settings["monitoring_window_minutes"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise RollbackError(f"invalid rollback configuration: {error}") from error
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value <= 0):
+        raise RollbackError("monitoring_window_minutes must be a positive finite number")
+    return value
+
+
+def timestamp(value, field):
+    if not isinstance(value, str):
+        raise RollbackError(f"missing or invalid {field}")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise RollbackError(f"invalid {field}: {value}") from error
+    if parsed.tzinfo is None:
+        raise RollbackError(f"{field} must include a timezone")
+    return parsed.astimezone(timezone.utc)
+
+
+def within_window(merged_at, completed_at, minutes):
+    """The limit is inclusive; negative and late intervals are intentional no-ops."""
+    elapsed = (completed_at - merged_at).total_seconds()
+    return 0 <= elapsed <= minutes * 60
+
+
+def attribution_lines(message):
+    return [line for line in message.splitlines() if line.startswith("Factory-Merged-")]
+
+
+def candidate_number(message, kind):
+    values = []
+    for line in attribution_lines(message):
+        match = TRAILER_RE.fullmatch(line)
+        if match and match.group(1) == kind:
+            values.append(match.group(2))
+    return int(values[0]) if values and len(set(values)) == 1 else None
+
+
+def parse_attribution(message):
+    lines = attribution_lines(message)
+    if not lines:
+        return None
+    matches = [TRAILER_RE.fullmatch(line) for line in lines]
+    if (len(lines) != 2 or any(match is None for match in matches)
+            or sorted(match.group(1) for match in matches) != ["Issue", "PR"]):
+        raise AttributionError("merge commit has partial, duplicate, or malformed factory trailers")
+    values = {match.group(1): int(match.group(2)) for match in matches}
+    return values["PR"], values["Issue"]
+
+
+def validate_original_pr(number, merge_sha):
+    data = gh_json("pr", "view", str(number), "--json",
+                   "number,state,mergedAt,mergeCommit,baseRefName,headRefName,url")
+    merge_commit = data.get("mergeCommit") or {}
+    if data.get("number") != number:
+        raise AttributionError("GitHub returned a different original PR")
+    if data.get("state") != "MERGED" or not data.get("mergedAt"):
+        raise AttributionError(f"original PR #{number} is not merged")
+    if merge_commit.get("oid") != merge_sha:
+        raise AttributionError("original PR mergeCommit.oid does not equal the failed run head_sha")
+    if data.get("baseRefName") != BASE:
+        raise AttributionError(f"original PR #{number} does not target {BASE}")
+    head = data.get("headRefName")
+    if not isinstance(head, str) or not head.startswith("factory/") or len(head) <= len("factory/"):
+        raise AttributionError("original PR did not come from a factory branch")
+    return data
+
+
+def validate_original_issue(number):
+    data = gh_json("issue", "view", str(number), "--json", "number,state,url")
+    if data.get("number") != number or data.get("state") not in {"OPEN", "CLOSED"}:
+        raise AttributionError(f"original issue #{number} could not be validated")
+    return data
+
+
+def rollback_marker(merge_sha):
+    return f"<!-- factory:rollback:{merge_sha} -->"
+
+
+def upsert_comment(kind, number, body):
+    """Create or update the one marked rollback thread on an issue or PR."""
+    marker = body.splitlines()[0]
+    path = f"repos/{{owner}}/{{repo}}/issues/{number}/comments"
+    payload = gh_json("api", path, "--paginate", "--slurp")
+    comments = ([comment for page in payload for comment in page]
+                if all(isinstance(page, list) for page in payload) else payload)
+    matches = [comment for comment in comments
+               if isinstance(comment.get("body"), str)
+               and comment["body"].splitlines()[:1] == [marker]]
+    if len(matches) > 1:
+        raise RollbackError(f"multiple rollback comments found on {kind} #{number}")
+    if matches:
+        gh("api", f"repos/{{owner}}/{{repo}}/issues/comments/{matches[0]['id']}",
+           "-X", "PATCH", "-f", f"body={body}")
+    else:
+        gh("api", path, "-X", "POST", "-f", f"body={body}")
+
+
+def revert_pr_body(merge_sha, pr_number, issue_number, run_url):
+    return "\n".join([
+        rollback_marker(merge_sha),
+        f"Reverts #{pr_number}",
+        f"Original issue: #{issue_number}",
+        "",
+        f"Factory Main CI failed: {run_url}",
+        f"Merge commit: {merge_sha}",
+        "",
+        "This revert requires human review. Automation must not merge it.",
+    ])
+
+
+def valid_existing_pr(data, branch, merge_sha, pr_number, issue_number):
+    body = data.get("body") or ""
+    return (data.get("headRefName") == branch
+            and data.get("baseRefName") == BASE
+            and not data.get("isDraft", False)
+            and rollback_marker(merge_sha) in body.splitlines()[:1]
+            and f"Reverts #{pr_number}" in body.splitlines()
+            and f"Original issue: #{issue_number}" in body.splitlines()
+            and isinstance(data.get("url"), str) and data["url"].startswith("https://")
+            and isinstance(data.get("number"), int))
+
+
+def find_existing_revert_pr(branch, merge_sha, pr_number, issue_number):
+    candidates = gh_json("pr", "list", "--state", "all", "--head", branch,
+                         "--base", BASE, "--limit", "100", "--json",
+                         "number,url,body,headRefName,baseRefName,isDraft,state")
+    if not candidates:
+        return None
+    if len(candidates) != 1:
+        raise RollbackError(f"multiple revert PRs found for {merge_sha}")
+    candidate = candidates[0]
+    if not valid_existing_pr(candidate, branch, merge_sha, pr_number, issue_number):
+        raise RollbackError("an existing revert PR has unexpected metadata; refusing to replace it")
+    return candidate
+
+
+def remote_branch_exists(branch):
+    result = git("ls-remote", "--exit-code", "--heads", "origin",
+                 f"refs/heads/{branch}", check=False)
+    if result.returncode == 0:
+        return True
+    if result.returncode == 2:
+        return False
+    detail = redacted(result.stderr or result.stdout).strip()
+    raise RollbackError(f"could not inspect remote revert branch: {detail}")
+
+
+def create_revert_pr(context):
+    merge_sha = context["merge_sha"]
+    branch = f"factory/revert-{merge_sha}"
+    existing = find_existing_revert_pr(branch, merge_sha, context["pr_number"],
+                                       context["issue_number"])
+    if existing:
+        return existing
+    if remote_branch_exists(branch):
+        raise RollbackError(f"remote branch {branch} already exists without a valid revert PR")
+
+    git("fetch", "origin", BASE)
+    git("fetch", "origin", merge_sha)
+    git("switch", "-c", branch, f"origin/{BASE}")
+    try:
+        git("revert", "--no-edit", merge_sha)
+    except RollbackError:
+        git("revert", "--abort", check=False)
+        raise
+    git("push", "origin", branch)
+    body = revert_pr_body(merge_sha, context["pr_number"], context["issue_number"],
+                          context["run_url"])
+    url = gh("pr", "create", "--base", BASE, "--head", branch,
+             "--title", f"Revert factory merge {merge_sha}", "--body", body).strip()
+    if not url.startswith("https://"):
+        raise RollbackError("GitHub did not return a revert PR URL")
+    return {"number": None, "url": url, "headRefName": branch, "baseRefName": BASE,
+            "body": body, "isDraft": False, "state": "OPEN"}
+
+
+def success_body(context, revert_url):
+    return "\n".join([
+        rollback_marker(context["merge_sha"]),
+        "**Factory rollback: revert PR is ready for human review.**",
+        "",
+        f"Failed Factory Main CI run: {context['run_url']}",
+        f"Revert PR: {revert_url}",
+        f"Merge commit: `{context['merge_sha']}`",
+        "",
+        "The original issue has been reopened and labeled `factory:reverted`. "
+        "Automation will not merge the revert PR.",
+    ])
+
+
+def complete_success(context, revert):
+    revert_url = revert.get("url")
+    if not isinstance(revert_url, str) or not revert_url.startswith("https://"):
+        raise RollbackError("cannot complete rollback without a revert PR URL")
+    body = success_body(context, revert_url)
+    upsert_comment("pr", context["pr_number"], body)
+    upsert_comment("issue", context["issue_number"], body)
+    if context["issue_data"].get("state") == "CLOSED":
+        gh("issue", "reopen", str(context["issue_number"]))
+    gh("label", "create", REVERTED_LABEL, "--color", "0E8A16",
+       "--description", "Factory merge has a revert PR", "--force")
+    gh("issue", "edit", str(context["issue_number"]), "--add-label", REVERTED_LABEL)
+
+
+def failure_body(context, error):
+    lines = [
+        rollback_marker(context["merge_sha"]),
+        "**Factory rollback needs human intervention.**",
+        "",
+        f"Failed Factory Main CI run: {context['run_url']}",
+        f"Merge commit: `{context['merge_sha']}`",
+        "",
+        "The factory could not complete and verify every rollback step. "
+        "No automatic merge was attempted.",
+        "",
+        "```text",
+        redacted(error),
+        "```",
+    ]
+    if context.get("revert_url"):
+        lines.append(f"Existing revert PR requiring review: {context['revert_url']}")
+    return "\n".join(lines)
+
+
+def best_effort_failure(context, error):
+    body = failure_body(context, error)
+    for kind, key in (("pr", "pr_number"), ("issue", "issue_number")):
+        number = context.get(key)
+        if number is None:
+            continue
+        try:
+            upsert_comment(kind, number, body)
+        except Exception as comment_error:
+            print(f"rollback: warning: could not comment on {kind} #{number}: "
+                  f"{redacted(comment_error)}", file=sys.stderr)
+
+    issue_number = context.get("issue_number")
+    pr_number = context.get("pr_number")
+    issue_labeled = False
+    if issue_number is not None:
+        try:
+            gh("issue", "edit", str(issue_number), "--add-label", NEEDS_HUMAN_LABEL)
+            issue_labeled = True
+        except Exception as label_error:
+            print(f"rollback: warning: could not label issue #{issue_number}: "
+                  f"{redacted(label_error)}", file=sys.stderr)
+    if not issue_labeled and pr_number is not None:
+        try:
+            gh("pr", "edit", str(pr_number), "--add-label", NEEDS_HUMAN_LABEL)
+        except Exception as label_error:
+            print(f"rollback: warning: could not label PR #{pr_number}: "
+                  f"{redacted(label_error)}", file=sys.stderr)
+
+
+def process_event(event):
+    data = eligible_run(event)
+    if data is None:
+        return 0
+    merge_sha = data.get("head_sha")
+    run_url = data.get("html_url")
+    if not isinstance(merge_sha, str) or not SHA_RE.fullmatch(merge_sha):
+        print("rollback: failed run has no valid full head_sha", file=sys.stderr)
+        return 1
+    if not isinstance(run_url, str) or not run_url.startswith("https://"):
+        print("rollback: failed run has no valid html_url", file=sys.stderr)
+        return 1
+
+    context = {"merge_sha": merge_sha, "run_url": run_url,
+               "pr_number": None, "issue_number": None}
+    try:
+        commit = gh_json("api", f"repos/{{owner}}/{{repo}}/commits/{merge_sha}")
+        message = (commit.get("commit") or {}).get("message")
+        if not isinstance(message, str):
+            raise AttributionError("repository API returned no merge commit message")
+        if not attribution_lines(message):
+            print(f"rollback: ignoring unrelated/manual merge {merge_sha}")
+            return 0
+        context["pr_number"] = candidate_number(message, "PR")
+        context["issue_number"] = candidate_number(message, "Issue")
+
+        attribution = parse_attribution(message)
+        if attribution is None:
+            return 0
+        context["pr_number"], context["issue_number"] = attribution
+        context["pr_data"] = validate_original_pr(context["pr_number"], merge_sha)
+        context["issue_data"] = validate_original_issue(context["issue_number"])
+        minutes = load_monitoring_window()
+        completed_at = timestamp(data.get("updated_at"), "workflow completion timestamp")
+        merged_at = timestamp(context["pr_data"].get("mergedAt"), "original PR mergedAt")
+        if not within_window(merged_at, completed_at, minutes):
+            print(f"rollback: ignoring out-of-window merge {merge_sha}")
+            return 0
+        if MERGE_METHOD != "squash":
+            raise RollbackError("automatic rollback supports only squash factory merges")
+
+        revert = create_revert_pr(context)
+        context["revert_url"] = revert["url"]
+        complete_success(context, revert)
+    except Exception as error:
+        best_effort_failure(context, error)
+        print(f"rollback: {redacted(error)}", file=sys.stderr)
+        return 1
+
+    print(f"rollback: revert PR ready for human review: {context['revert_url']}")
+    return 0
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) > 1:
+        print("usage: factory/bin/rollback [event.json]", file=sys.stderr)
+        return 2
+    event_path = Path(argv[0]) if argv else Path(os.environ.get("GITHUB_EVENT_PATH", ""))
+    try:
+        event = json.loads(event_path.read_text())
+        if not isinstance(event, dict):
+            raise ValueError("event must be a JSON object")
+    except (OSError, ValueError) as error:
+        print(f"rollback: could not read event: {redacted(error)}", file=sys.stderr)
+        return 2
+    return process_event(event)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
