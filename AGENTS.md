@@ -26,7 +26,11 @@ python3 -m unittest discover -s factory/tests -v
 `/factory run` builds every open GitHub issue labeled `factory` through
 intake → spec → build → gate → review → approve, one PR per issue. State is in
 `factory/jobs/` (gitignored); `factory/bin/job` is its only writer. Checks:
-`factory/checks.sh`.
+`factory/checks.sh`. Budget controls live in `factory/budget.json`: optional
+per-job, UTC daily and ISO-weekly limits, all disabled by default, with 80%
+warnings. Exhausted factory budgets hold only new work and needs-info resumes;
+running jobs finish. Over-budget jobs wait for a higher per-job limit or
+rejection. See `.kimchi/skills/factory/SKILL.md` for the full controls.
 
 ### Remote-only gates
 
@@ -151,6 +155,7 @@ approver (opus) ── APPROVE  → sync with main, gate again, gh pr merge
 factory/
   config.json                 concurrency, rounds, labels, routing, protected paths, prices
   retries.json                per-stage execution-error budgets and exponential backoff
+  budget.json                 opt-in per-job, UTC daily and ISO-weekly cost limits
   checks.sh                   your repo's checks (add your commands here)
   workspace.json              isolated workspace resources, egress, and secret reference
   requirements.txt            pinned synchronous WebSocket client

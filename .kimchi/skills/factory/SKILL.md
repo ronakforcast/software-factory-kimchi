@@ -48,6 +48,7 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 ```
 <repo>/factory/config.json                     concurrency, rounds, labels, routing, prices
 <repo>/factory/retries.json                    execution retry budgets and initial backoff
+<repo>/factory/budget.json                     optional per-job, daily and weekly cost limits
 <repo>/factory/checks.sh                       the repo's checks; the gate runs it
 <repo>/factory/bin/job                         the only writer of job.json
 <repo>/factory/bin/ferment                     argv-safe high-complexity build launcher
@@ -70,6 +71,45 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 Read `job.json` with `cat` when you need a field. Read agents' files only by
 their first line (`head -1`); the agents put the detail there for the next
 agent and for the human, not for you. Your context has to last the whole run.
+
+## Cost budgets
+
+`factory/budget.json` is separate from `config.json`. The shipped file disables
+every limit and sets `alert_at` to `0.8`. A missing file, missing limit, or
+explicit `null` limit disables that limit; a missing `alert_at` also defaults
+to `0.8`. For example, an enabled configuration is:
+
+```json
+{
+  "per_job_usd": 5.0,
+  "daily_usd": 25.0,
+  "weekly_usd": 100.0,
+  "alert_at": 0.8
+}
+```
+
+Each job's current recorded `cost_usd` is attributed entirely to the UTC
+calendar day and ISO week (Monday through Sunday) containing its `started`
+timestamp. Running, waiting and finished jobs all count; costs are not prorated
+or moved as work continues. Daily spend resets at the next UTC midnight and
+weekly spend at the next Monday 00:00 UTC. At or above the daily or weekly
+limit, new issues and replied needs-info resumes are held or refused with the
+spend, limit and reset. Jobs already in running stages keep their normal
+`resume` rows and legal advances. There is no pause flag: admission resumes
+automatically after reset or when the operator raises the limit.
+
+A running job whose refreshed cost is strictly greater than `per_job_usd`
+escalates to needs-human; cost exactly equal to the limit continues. Its
+decision asks the operator to raise `per_job_usd` or reject the job. While it
+remains over budget, advance, merge and feedback cannot continue it. After
+raising the limit above its refreshed cost, use the normal feedback workflow
+to resume it; rejection remains available without changing the limit.
+
+At or above `alert_at` of a configured daily or weekly limit, `job queue` and
+`job summary` print `BUDGET WARNING:` lines with the period, spend, limit and
+percentage, including when exhausted. These are status lines, not tab-separated
+queue action rows. Surface them unchanged in `/factory run` output and never
+treat them as work to start.
 
 ## Spawning agents
 
@@ -278,14 +318,17 @@ then moves the job to `merged`; stop any agents still running for it.
 
 1. Run `factory/bin/job queue`. Each line is `action  issue  job  stage  note`:
    `resume` (pick it up from its stage), `new` (no job yet), `hold` (no free
-   slot, unmet dependencies, or a circular dependency), `wait` (needs the
-   author or you) or `skip`. The script enforces `concurrency`: every job in a
-   running stage holds a slot, and only as many `new` and replied `needs-info`
-   lines as there are free slots come out as `new` or `resume`; the rest are
-   `hold`. A dependency `hold` has no job, consumes no slot, and its note names
-   the blockers or closed cycle path. Never pass a dependency hold to
-   `job create`. `job create` and the `needs-info → intake` move refuse when no
-   slot is free.
+   slot, unmet dependencies, a circular dependency, or an exhausted budget),
+   `wait` (needs the author or you) or `skip`. The script enforces
+   `concurrency`: every job in a running stage holds a slot, and only as many
+   `new` and replied `needs-info` lines as there are free slots come out as
+   `new` or `resume`; the rest are `hold`. A dependency `hold` has no job,
+   consumes no slot, and its note names the blockers or closed cycle path.
+   Never pass a dependency hold to `job create`. `job create` and the
+   `needs-info → intake` move refuse when no slot is free or a daily/weekly
+   budget is exhausted. A factory budget hold affects only `new` and replied
+   needs-info rows, never running-stage `resume` rows. `BUDGET WARNING:` lines
+   are status, not action rows; surface them unchanged in the run output.
 2. Start every `resume` and `new` line, nothing else. Don't judge issues
    yourself: every new issue goes to intake, which decides whether it gets
    built. For a new issue, `factory/bin/job create <n>` prints the job id;
