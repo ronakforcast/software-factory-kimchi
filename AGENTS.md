@@ -15,6 +15,11 @@ This is a fresh project. Add your project-specific setup instructions here:
 ## Validation Commands
 
 Add your project's test, lint, and build commands to `factory/checks.sh`.
+Run the execution-retry regression tests with:
+
+```bash
+python3 -m unittest discover -s factory/tests -v
+```
 
 ## Software Factory
 
@@ -122,6 +127,7 @@ approver (opus) ── APPROVE  → sync with main, gate again, gh pr merge
     approver.md               kimi-k3.1-pro  APPROVE or ESCALATE
 factory/
   config.json                 concurrency, rounds, labels, routing, protected paths, prices
+  retries.json                per-stage execution-error budgets and exponential backoff
   checks.sh                   your repo's checks (add your commands here)
   workspace.json              isolated workspace resources, egress, and secret reference
   requirements.txt            pinned synchronous WebSocket client
@@ -145,3 +151,9 @@ from every registered checkout's `factory/config.json` on each poll (or the loca
 `config.json` without a registry); unavailable or invalid config hides only the meter.
 `factory/bin/job` records cumulative `tokens_total` alongside `cost_usd` during its
 existing transcript scan and sync cadence.
+
+Execution retries are separate from `max_rounds`: `factory/retries.json` sets
+an independent `max_retries` budget for each stage, with waits of 1, 2 and 4
+minutes under the default configuration. Only execution failures retry; a
+negative gate, review, build or approver verdict still follows the normal
+build-round workflow.

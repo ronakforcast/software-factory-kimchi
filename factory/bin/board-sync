@@ -13,7 +13,7 @@ PROJECT_NUMBER = 1
 # Map job stages to board status option IDs
 STAGE_TO_STATUS = {
     "intake": "30cbb8ad",      # Intake
-    "needs-info": "30cbb8ad",  # Intake (waiting)
+    "needs-info": "57d94041",  # Needs Info
     "spec": "620c52d2",        # Spec
     "build": "c5fadeb9",       # Build
     "gate": "c5fadeb9",        # Build
@@ -22,7 +22,7 @@ STAGE_TO_STATUS = {
     "merging": "cc854b80",     # Review
     "needs-human": "b3f20ea3", # Needs Human
     "merged": "4c14f726",      # Done
-    "rejected": "4c14f726",    # Done
+    "rejected": "99c5030d",    # Rejected
 }
 
 def run_gh(args):
@@ -113,6 +113,10 @@ def close_rejected_issue(issue):
             break
 
     comment = f"🚫 **Rejected by factory**\n\n{rejection_msg}\n\nTo resubmit, create a new issue addressing the concerns above."
+    # Label before closing so the board workflow maps it to Rejected, not Done
+    run_gh(["label", "create", "factory:rejected", "--color", "6e7781",
+            "--description", "Rejected by the factory", "--force"])
+    run_gh(["issue", "edit", str(issue), "--add-label", "factory:rejected"])
     run_gh(["issue", "close", str(issue), "--comment", comment])
     print(f"  Closed rejected issue #{issue}")
 

@@ -41,6 +41,17 @@ GitHub Issue (labeled "factory")
    Merged PR ✓
 ```
 
+## Automatic execution retries
+
+`factory/retries.json` configures a separate execution-error budget for every
+stage. By default an operation gets its initial attempt plus up to three
+retries, with blocking waits of **1 minute, 2 minutes, then 4 minutes**. Every
+retry and the final exhaustion are recorded in `job.json`; exhaustion posts the
+normal `factory:needs-human` alert. Agent crashes and tool errors retry, but
+negative verdicts do not: gate failures, review changes, blocked builds and
+approver escalations continue to use the existing build-round workflow rather
+than consuming retry attempts.
+
 ## Quick Start
 
 ```bash
@@ -160,8 +171,10 @@ python3 -m unittest discover -s factory/tests -v
 | Spec | Writing specification |
 | Build | Implementing code |
 | Review | Code review in progress |
+| Needs Info | Waiting for the author to answer a question |
 | Needs Human | **Your turn** - merge PR or give feedback |
-| Done | Merged or rejected |
+| Rejected | Rejected by the factory or a human |
+| Done | Merged |
 
 Factory issues also have a **Cost** text field, displayed in USD (for example, `$1.23`). The local factory publishes its API-equivalent job cost as the job advances, and the board workflow refreshes the field from the resulting issue comment.
 
@@ -228,6 +241,7 @@ The GitHub Action needs a token with `project` scope:
   factory-board.yml          # Auto-sync to GitHub Projects
 factory/
   config.json                # Settings
+  retries.json               # Execution retry budgets and backoff
   checks.sh                  # Your test/lint/build commands
   workspace.json             # Resources, registry egress, and secret reference
   requirements.txt           # Pinned synchronous WebSocket client
