@@ -323,9 +323,18 @@ def label(kind, number, add=None, remove=None):
 # ---- Cost from Kimchi transcripts ------------------------------------------
 
 
-def transcripts_dir():
-    config = Path(os.environ.get("KIMCHI_CONFIG_DIR", Path.home() / ".kimchi"))
-    return config / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(REPO))
+def transcripts_dirs():
+    """Directories holding agent transcripts, newest layout first.
+
+    Kimchi:  <config>/harness/sessions/<project-slug>/agent-outputs/<session>/tasks/*.output
+    Legacy:  <config>/projects/<project>/<session>/subagents/agent-*.jsonl
+    """
+    config = Path(os.environ.get("KIMCHI_CONFIG_DIR", Path.home() / ".config" / "kimchi"))
+    slug = "--" + re.sub(r"[^A-Za-z0-9]", "-", str(REPO).strip("/")) + "--"
+    return [
+        config / "harness" / "sessions" / slug,
+        config / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(REPO)),
+    ]
 
 
 def session_files(job):
@@ -453,25 +462,41 @@ def usage_tokens(usage):
     return (usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
             + usage.get("cache_creation_input_tokens", 0) + usage.get("cache_read_input_tokens", 0))
 
+def usage_tokens(usage):
+    if "input_tokens" in usage:
+        return (usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+                + usage.get("cache_creation_input_tokens", 0) + usage.get("cache_read_input_tokens", 0))
+    return (usage.get("input", 0) + usage.get("output", 0)
+            + usage.get("cacheRead", 0) + usage.get("cacheWrite", 0))
+
 
 def usage_cost(model, usage):
-    prices = CONFIG["prices_usd_per_mtok"]
+    direct = (usage.get("cost") or {}).get("total")
+    if isinstance(direct, (int, float)) and direct > 0:
+        return float(direct)
     if usage_tokens(usage) == 0 or not isinstance(model, str):
         return 0.0
+    prices = CONFIG["prices_usd_per_mtok"]
     if model not in prices:
         matching = [k for k in prices if model.endswith(k.split("/")[-1])]
         if not matching:
             return 0.0
         model = matching[0]
     p = prices[model]
-    split = usage.get("cache_creation") or {}
-    write_1h = split.get("ephemeral_1h_input_tokens", 0)
-    write_5m = usage.get("cache_creation_input_tokens", 0) - write_1h
-    return (usage.get("input_tokens", 0) * p["input"]
-            + usage.get("output_tokens", 0) * p["output"]
+    if "input_tokens" in usage:
+        split = usage.get("cache_creation") or {}
+        write_1h = split.get("ephemeral_1h_input_tokens", 0)
+        write_5m = usage.get("cache_creation_input_tokens", 0) - write_1h
+        read = usage.get("cache_read_input_tokens", 0)
+        inp, out = usage.get("input_tokens", 0), usage.get("output_tokens", 0)
+    else:
+        write_1h, write_5m = 0, usage.get("cacheWrite", 0)
+        read = usage.get("cacheRead", 0)
+        inp, out = usage.get("input", 0), usage.get("output", 0)
+    return (inp * p["input"] + out * p["output"]
             + write_5m * p["cache_write_5m"]
             + write_1h * p["cache_write_1h"]
-            + usage.get("cache_read_input_tokens", 0) * p["cache_read"]) / 1e6
+            + read * p["cache_read"]) / 1e6
 
 
 def transcript_usage_file(path, controlled, needle):
@@ -483,7 +508,7 @@ def transcript_usage_file(path, controlled, needle):
         msg = entry.get("message")
         if (entry.get("type") == "assistant" and isinstance(msg, dict)
                 and isinstance(msg.get("usage"), dict) and msg["usage"]):
-            message_id = msg.get("id") or f"line-{number}"
+            message_id = msg.get("responseId") or msg.get("id") or f"line-{number}"
             usage_by_message[message_id] = (msg.get("model"), msg["usage"])
     cost = sum(usage_cost(model, usage) for model, usage in usage_by_message.values())
     tokens = sum(usage_tokens(usage) for _, usage in usage_by_message.values())
@@ -491,12 +516,11 @@ def transcript_usage_file(path, controlled, needle):
 
 
 def transcript_usage(job):
-    """API-equivalent cost and tokens from controlled and matching legacy transcripts."""
+    """API-equivalent cost and tokens from controlled and matching transcripts."""
     cost = 0.0
     tokens_total = 0
     seen = set()
-    controlled = session_files(job)
-    for path in controlled:
+    for path in session_files(job):
         physical = path.resolve()
         if physical in seen:
             continue
@@ -505,16 +529,18 @@ def transcript_usage(job):
         cost += file_cost
         tokens_total += file_tokens
     needle = f"Job folder: {job_dir(job['id'])}/"
-    transcripts = transcripts_dir()
-    if transcripts.exists():
-        for path in sorted(transcripts.glob("*/subagents/agent-*.jsonl")):
-            physical = path.resolve()
-            if physical in seen:
-                continue
-            seen.add(physical)
-            file_cost, file_tokens = transcript_usage_file(path, False, needle)
-            cost += file_cost
-            tokens_total += file_tokens
+    for base in transcripts_dirs():
+        if not base.exists():
+            continue
+        for pattern in ("agent-outputs/*/tasks/*.output", "*/subagents/agent-*.jsonl"):
+            for path in sorted(base.glob(pattern)):
+                physical = path.resolve()
+                if physical in seen:
+                    continue
+                seen.add(physical)
+                file_cost, file_tokens = transcript_usage_file(path, False, needle)
+                cost += file_cost
+                tokens_total += file_tokens
     return round(cost, 2), int(tokens_total)
 
 
