@@ -115,9 +115,9 @@ jobs:
                   }
                 }
               }
-            }' --jq '.data.user.projectV2.field' > /tmp/progress-field.json
+            }' --jq '.data.user.projectV2.field' > /tmp/progress-field.json || true
 
-          PROGRESS_FIELD_ID=$(jq -r '.id // empty' /tmp/progress-field.json)
+          PROGRESS_FIELD_ID=$(jq -r '.id // empty' /tmp/progress-field.json 2>/dev/null)
           if [ -z "$PROGRESS_FIELD_ID" ]; then
             gh api graphql -F projectId="$PROJECT_ID" -f query='
               mutation($projectId: ID!) {
@@ -219,8 +219,8 @@ jobs:
           if [ "$FIRST_LINE" != "<!-- factory:progress -->" ]; then
             exit 0
           fi
-          if ! PAYLOAD=$(printf '%s\n' "$PAYLOAD" | jq -e -c \
-            'type == "object" and (.updated | type) == "string"'); then
+          if ! printf '%s\n' "$PAYLOAD" | jq -e \
+            'type == "object" and (.updated | type) == "string"' > /dev/null; then
             echo "Progress comment does not contain a valid JSON payload; skipping progress sync"
             exit 0
           fi
