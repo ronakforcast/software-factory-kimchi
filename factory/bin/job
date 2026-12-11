@@ -1436,7 +1436,8 @@ def advance(job, stage, execution_exhaustion=False, budget_stop=False, teleport_
     elif old == "investigate":
         report = d / "investigation.md"
         if not report.exists():
-            raise ExecutionError("investigation.md doesn't exist; the investigator must write it")
+            raise ExecutionError(
+                "investigation.md doesn't exist; the investigator's reply is missing")
         want = {"spec": "CONTINUE", "needs-info": "NEEDS-INFO", "no-change": "NO-CHANGE"}[stage]
         outcome = header(report).get("OUTCOME")
         if not outcome:
