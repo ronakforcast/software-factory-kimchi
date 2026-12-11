@@ -164,6 +164,7 @@ factory/
   requirements.txt            pinned synchronous WebSocket client
   tests/test_workspace.py     offline workspace lifecycle and security tests
   bin/workspace.py            Kimchi API, source transport, remote PTY, and cleanup
+  bin/spawn                   runs each factory agent as a headless Kimchi session
   bin/job                     the only writer of job.json; refuses illegal moves; merges
   bin/ferment                 literal-argv one-shot Ferment launcher for complex builds
   bin/gate                    reconstructs the job tree remotely → round-N/checks.md

@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Run one factory agent as a separate headless Kimchi session.
+
+Usage: spawn <agent> <job-id> [--model <model>] [--cwd <path>] < prompt.txt
+
+The prompt is read from stdin and passed to `kimchi -p` as a literal argv
+entry. The agent contract in .kimchi/agents/<agent>.md is appended as the
+system prompt, the job's absolute session directory is used, and the job is
+synced after the session exits. This replaces in-process subagents: every
+factory agent is its own Kimchi session.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+def route_model(agent, repo):
+    result = subprocess.run(
+        [str(repo / "factory" / "bin" / "route"), "model", agent],
+        cwd=repo, capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or f"route model failed for {agent}")
+    return result.stdout.strip()
+
+
+def build_command(agent, job_id, model, task, repo, cwd):
+    job_dir = repo / "factory" / "jobs" / job_id
+    sessions = (job_dir / "sessions").resolve()
+    sessions.mkdir(parents=True, exist_ok=True)
+    contract = repo / ".kimchi" / "agents" / f"{agent}.md"
+    if not contract.is_file():
+        raise RuntimeError(f"missing agent contract: {contract}")
+    command = [
+        "kimchi", "-p", task,
+        "--model", model,
+        "--session-dir", str(sessions),
+        "--append-system-prompt", contract.read_text(),
+        "--approve",
+    ]
+    return command, sessions
+
+
+def main(argv=None, repo=REPO, task=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("agent", help="agent name from .kimchi/agents/")
+    parser.add_argument("job_id")
+    parser.add_argument("--model", help="model id; defaults to `route model <agent>`")
+    parser.add_argument("--cwd", help="working directory; defaults to the job worktree")
+    args = parser.parse_args(argv)
+
+    repo = Path(repo).resolve()
+    job_dir = repo / "factory" / "jobs" / args.job_id
+    if not job_dir.is_dir():
+        print(f"spawn: unknown job {args.job_id}", file=sys.stderr)
+        return 2
+    task = sys.stdin.read() if task is None else task
+    if not task.strip():
+        print("spawn: empty prompt", file=sys.stderr)
+        return 2
+
+    try:
+        job = json.loads((job_dir / "job.json").read_text())
+        model = args.model or route_model(args.agent, repo)
+        cwd = Path(args.cwd or job.get("worktree") or repo).resolve()
+        command, _ = build_command(args.agent, args.job_id, model, task, repo, cwd)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"spawn: {exc}", file=sys.stderr)
+        return 2
+
+    env = os.environ.copy()
+    env["KIMCHI_PERMISSIONS"] = "auto"
+    try:
+        result = subprocess.run(command, cwd=cwd, env=env, check=False)
+        returncode = result.returncode
+    except OSError as exc:
+        print(f"spawn: couldn't invoke kimchi: {exc}", file=sys.stderr)
+        returncode = 2
+
+    sync = subprocess.run(
+        [str(repo / "factory" / "bin" / "job"), "sync", args.job_id],
+        cwd=repo, check=False,
+    ).returncode
+    return returncode if returncode != 0 else sync
+
+
+if __name__ == "__main__":
+    sys.exit(main())
