@@ -42,7 +42,7 @@ class RouteModelTests(unittest.TestCase):
     def test_pipeline_override_precedence(self):
         models = policy(builder="kimchi-dev/kimi-k3.1-pro")
         self.assertEqual(route.pipeline_model("builder", models), "kimchi-dev/kimi-k3.1-pro")
-        for agent in ("intake", "spec-writer", "approver"):
+        for agent in ("intake", "investigator", "spec-writer", "approver"):
             self.assertEqual(route.pipeline_model(agent, models), "auto")
 
     def test_model_cli_prints_only_the_resolved_model(self):

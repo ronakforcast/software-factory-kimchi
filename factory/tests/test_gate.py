@@ -38,7 +38,8 @@ class GateStreamingTest(unittest.TestCase):
                 return 7, output, 1
 
             def run():
-                with mock.patch.object(gate_module.workspace, "run_checks", side_effect=remote_checks):
+                with mock.patch.object(gate_module.workspace, "run_checks", side_effect=remote_checks), \
+                        mock.patch.object(gate_module, "remote_configured", return_value=True):
                     result["value"] = gate_module.run_checks(root, log, "job-7")
 
             thread = threading.Thread(target=run)

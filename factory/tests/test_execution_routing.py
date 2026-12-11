@@ -214,8 +214,8 @@ class RouteIntegrationTests(unittest.TestCase):
                 mock.patch.object(job, "publish_cost"), \
                 mock.patch.object(job, "publish_progress"), \
                 mock.patch.object(job, "run", return_value=SimpleNamespace(returncode=0)):
-            advanced = job.advance(saved, "spec")
-        self.assertEqual(advanced["stage"], "spec")
+            advanced = job.advance(saved, "investigate")
+        self.assertEqual(advanced["stage"], "investigate")
 
     def test_disabled_never_calls_classifier_and_normal_spec_transition_needs_no_decision(self):
         self.write_config(enabled=False)

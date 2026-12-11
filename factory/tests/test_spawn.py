@@ -44,6 +44,36 @@ class SpawnTest(unittest.TestCase):
                              "intake contract\n")
             self.assertIn("--approve", command)
 
+    def test_investigator_launches_read_only_in_plan_mode(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self.make_repo(temp, agent="investigator")
+            command, _ = spawn.build_command(
+                "investigator", "001-test", "m", "look around", repo, repo
+            )
+            self.assertIn("--plan", command)
+            self.assertIn("--no-approve", command)
+            self.assertNotIn("--approve", command)
+            self.assertEqual(command[command.index("--deny-tool") + 1], "web_fetch,web_search")
+
+    def test_main_sets_plan_permissions_for_investigator_only(self):
+        for agent, expected in (("investigator", "plan"), ("intake", "auto")):
+            with self.subTest(agent=agent), tempfile.TemporaryDirectory() as temp:
+                repo = self.make_repo(temp, agent=agent)
+                calls = []
+
+                def fake_run(command, **kwargs):
+                    calls.append((command, kwargs))
+                    return mock.Mock(returncode=0)
+
+                with mock.patch.object(spawn.subprocess, "run", side_effect=fake_run), \
+                        mock.patch.object(spawn, "route_model", return_value="m"):
+                    rc = spawn.main([agent, "001-test"], repo=repo, task="x")
+                self.assertEqual(rc, 0)
+                self.assertEqual(calls[0][1]["env"]["KIMCHI_PERMISSIONS"], expected)
+                command = calls[0][0]
+                self.assertEqual("--approve" in command, expected == "auto")
+                self.assertEqual("--plan" in command, expected == "plan")
+
     def write_policy(self, repo, policy=None, raw=None):
         path = repo / "factory" / "mcp.json"
         path.parent.mkdir(parents=True, exist_ok=True)
