@@ -251,17 +251,22 @@ then moves the job to `merged`; stop any agents still running for it.
 
 1. Run `factory/bin/job queue`. Each line is `action  issue  job  stage  note`:
    `resume` (pick it up from its stage), `new` (no job yet), `hold` (no free
-   slot), `wait` (needs the author or you) or `skip`. The script enforces
-   `concurrency`: every job in a running stage holds a slot, and only as many
-   `new` and replied `needs-info` lines as there are free slots come out as
-   `new` or `resume`; the rest are `hold`. `job create` and the
-   `needs-info → intake` move refuse when no slot is free.
+   slot, unmet dependencies, or a circular dependency), `wait` (needs the
+   author or you) or `skip`. The script enforces `concurrency`: every job in a
+   running stage holds a slot, and only as many `new` and replied `needs-info`
+   lines as there are free slots come out as `new` or `resume`; the rest are
+   `hold`. A dependency `hold` has no job, consumes no slot, and its note names
+   the blockers or closed cycle path. Never pass a dependency hold to
+   `job create`. `job create` and the `needs-info → intake` move refuse when no
+   slot is free.
 2. Start every `resume` and `new` line, nothing else. Don't judge issues
    yourself: every new issue goes to intake, which decides whether it gets
    built. For a new issue, `factory/bin/job create <n>` prints the job id;
    start it at **intake**.
 3. Each time a job finishes, run `factory/bin/job queue` again and start its
-   `resume` lines you aren't already running and its `new` lines.
+   `resume` lines you aren't already running and its `new` lines. This requeue
+   starts dependents automatically once their blockers merge, or when a
+   job-less blocker closes.
 4. When nothing is queued or running, print `factory/bin/job summary <ids>`
    for the jobs this run touched, then list what waits on a human: PRs to
    review (merge one to approve it, or give feedback with `/factory`) and
@@ -279,8 +284,10 @@ as `resume`: run `factory/bin/job advance <id> intake` and go to **intake**.
 ## /factory run <n>
 
 Run one issue with the same steps. If `factory/bin/job queue` shows a job for
-it, resume that job; otherwise `factory/bin/job create <n>`. Finish with the
-summary line for that job.
+it, resume that job; otherwise `factory/bin/job create <n>`. Creation enforces
+the same unmet-dependency and circular-dependency guard as the queue. If it
+refuses, report the blockers or cycle to the user; never bypass the refusal.
+Finish with the summary line for that job.
 
 ## /factory <anything>
 

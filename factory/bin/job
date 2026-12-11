@@ -30,6 +30,7 @@ import re
 import subprocess
 import sys
 import time
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -825,6 +826,97 @@ def cmd_retry_args(args):
     cmd_retry(job, stage, target, " ".join(rest))
 
 
+# ---- Issue dependencies -----------------------------------------------------
+
+
+def parse_dependencies(body):
+    """Return same-repository issue references declared in an issue body."""
+    dependencies = []
+    seen = set()
+    for line in (body or "").splitlines():
+        match = re.match(r"^Depends on:(.*)$", line, re.I)
+        if not match:
+            continue
+        for entry in match.group(1).split(","):
+            reference = re.fullmatch(r"\s*#(\d+)\s*", entry)
+            if reference:
+                number = int(reference.group(1))
+                if number not in seen:
+                    seen.add(number)
+                    dependencies.append(number)
+    return dependencies
+
+
+def dependency_graph(issues, jobs):
+    """Dependencies between open factory issues that have not started."""
+    pending = {i["number"] for i in issues if i["number"] not in jobs}
+    return {
+        i["number"]: [n for n in parse_dependencies(i.get("body")) if n in pending]
+        for i in issues if i["number"] in pending
+    }
+
+
+def cycle_path(start, graph):
+    """Find a closed dependency path through start, if one exists."""
+    if start in graph[start]:
+        return [start, start]
+    queue = deque((n, [start, n]) for n in graph[start])
+    visited = set()
+    while queue:
+        node, path = queue.popleft()
+        if node in visited:
+            continue
+        visited.add(node)
+        for dependency in graph[node]:
+            if dependency == start:
+                return path + [start]
+            if dependency not in visited:
+                queue.append((dependency, path + [dependency]))
+    return None
+
+
+def format_cycle(path):
+    return " → ".join(f"#{n}" for n in path)
+
+
+class DependencyEvaluator:
+    """Fresh dependency state for one queue or create command."""
+
+    def __init__(self, issues, jobs):
+        self.jobs = jobs
+        self.graph = dependency_graph(issues, jobs)
+        self.cycles = {n: cycle_path(n, self.graph) for n in self.graph}
+        self.cycles = {n: path for n, path in self.cycles.items() if path}
+        self.states = {i["number"]: "OPEN" for i in issues}
+
+    def issue_state(self, number):
+        if number not in self.states:
+            try:
+                self.states[number] = fetch_issue(number)["state"]
+            except (Refused, OSError, ValueError, KeyError, TypeError):
+                self.states[number] = None
+        return self.states[number]
+
+    def hold_note(self, issue):
+        """Return the dependency hold note, or None when issue can start."""
+        number = issue["number"]
+        if number in self.cycles:
+            return f"circular dependency: {format_cycle(self.cycles[number])}"
+        blockers = []
+        for dependency in parse_dependencies(issue.get("body")):
+            job = self.jobs.get(dependency)
+            if job:
+                if job["stage"] != "merged":
+                    blockers.append((dependency, job["stage"] == "rejected"))
+            elif self.issue_state(dependency) != "CLOSED":
+                blockers.append((dependency, False))
+        if not blockers:
+            return None
+        refs = ", ".join(f"#{n} (rejected)" if rejected else f"#{n}"
+                          for n, rejected in blockers)
+        return f"waiting on {refs}"
+
+
 # ---- Commands --------------------------------------------------------------
 
 
@@ -846,6 +938,15 @@ def cmd_create(number):
         die(f"issue #{number} is {issue['state'].lower()}")
     if LABELS["queue"] not in {l["name"] for l in issue["labels"]}:
         die(f"issue #{number} isn't labeled {LABELS['queue']}")
+    issues = gh_json("issue", "list", "--label", LABELS["queue"], "--state", "open",
+                     "--limit", "200", "--json", "number,title,body")
+    issues = [issue if i["number"] == issue["number"] else i for i in issues]
+    if all(i["number"] != issue["number"] for i in issues):
+        issues.append(issue)
+    jobs = {j["issue"]: j for j in all_jobs()}
+    hold = DependencyEvaluator(issues, jobs).hold_note(issue)
+    if hold:
+        die(f"issue #{number}: {hold}")
     JOBS.mkdir(parents=True, exist_ok=True)
     numbers = [int(p.name.split("-")[0]) for p in JOBS.iterdir() if p.name[:3].isdigit()]
     job_id = f"{max(numbers, default=0) + 1:03d}-{slugify(issue['title'])}"
@@ -876,14 +977,19 @@ def cmd_queue():
         if j["stage"] not in TERMINAL and j["pr"] and pr_state(j) == "MERGED":
             save(advance(sync(j), "merged"))
     issues = gh_json("issue", "list", "--label", LABELS["queue"], "--state", "open",
-                     "--limit", "200", "--json", "number,title")
+                     "--limit", "200", "--json", "number,title,body")
+    dependencies = DependencyEvaluator(issues, jobs)
     open_numbers = {i["number"] for i in issues}
     running_rows, replied_rows, new_rows, other_rows = [], [], [], []
     for issue in sorted(issues, key=lambda i: i["number"]):
         n = issue["number"]
         j = jobs.get(n)
         if not j:
-            new_rows.append(("new", n, "-", "-", issue["title"]))
+            hold = dependencies.hold_note(issue)
+            if hold:
+                other_rows.append(("hold", n, "-", "-", hold))
+            else:
+                new_rows.append(("new", n, "-", "-", issue["title"]))
         elif j["stage"] == "needs-info":
             if replied_since_question(fetch_issue(n)):
                 replied_rows.append(("resume", n, j["id"], j["stage"], "author replied"))
