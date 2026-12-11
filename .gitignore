@@ -4,6 +4,10 @@
 /.worktrees/
 /.kimchi/ferments/
 
+# Local product runtime state
+/product/.runs/
+/product/factory.db
+
 # macOS
 .DS_Store
 

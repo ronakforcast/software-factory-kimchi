@@ -393,6 +393,7 @@ jobs:
           (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged)
         env:
           GH_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+          PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set_status() {
             local num=$1
@@ -445,7 +446,7 @@ jobs:
             move_to_done ${{ github.event.pull_request.number }}
             
             # Find linked issues from PR body (Closes #N, Fixes #N, etc.)
-            BODY="${{ github.event.pull_request.body }}"
+            BODY="$PR_BODY"
             LINKED=$(echo "$BODY" | grep -oE '(closes|fixes|resolves)\s*#[0-9]+' | grep -oE '[0-9]+' || true)
             for issue in $LINKED; do
               echo "Found linked issue #$issue"
@@ -459,9 +460,10 @@ jobs:
         if: github.event_name == 'pull_request' && github.event.action == 'opened'
         env:
           GH_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+          PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           # Check if PR closes a factory issue
-          BODY="${{ github.event.pull_request.body }}"
+          BODY="$PR_BODY"
           if echo "$BODY" | grep -qiE "(closes|fixes|resolves)\s*#[0-9]+"; then
             gh api graphql -f query='
               mutation {
