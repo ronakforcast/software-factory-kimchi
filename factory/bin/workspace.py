@@ -503,5 +503,6 @@ def run_checks(worktree, checks, base_branch="main", job_id="unknown", environ=N
             except Exception as exc:
                 last_run["deletion"] = "failed"
                 log += ("\n" if log else "") + f"Workspace {workspace_id} deletion failed: {type(exc).__name__}."
-                code = 1
+                if code == 0:
+                    code = 1
     return code, _redact(log, sensitive), int(time.monotonic() - start)

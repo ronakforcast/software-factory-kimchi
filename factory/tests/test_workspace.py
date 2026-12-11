@@ -310,6 +310,13 @@ class ExecutionTests(unittest.TestCase):
         self.assertIn("deletion failed", log)
         self.assertEqual(client.deleted, ["workspace-123"])
 
+    def test_delete_failure_preserves_nonzero_check_status(self):
+        (code, log, _), client, _, _, _ = successful_run(self, status=3, delete_error="delete failed")
+        self.assertEqual(code, 3)
+        self.assertIn("remote check output", log)
+        self.assertIn("deletion failed", log)
+        self.assertEqual(client.deleted, ["workspace-123"])
+
     def test_redaction_and_no_patch_or_authorization_values_in_artifacts(self):
         output = (
             "test-api-key-sentinel test-secret-reference-sentinel test-worker-token-sentinel\n"
