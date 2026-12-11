@@ -27,7 +27,7 @@ route (script)     → reviewers/models via config.json + models.json; optional 
 worktree           → factory/<job-id> from origin/<base>
 spec-writer (auto) → spec.md
 builder (auto)     → ordinary Agent, or high-complexity Ferment one-shot
-                     commits; the first push opens a draft PR "Closes #<n>"
+                     commits; generates the initial draft body and refreshes it every round
 gate (script)      → checks.sh; FAIL → builder gets the log, no reviewers spawned
 reviewers (routed) → parallel, WAIT FOR ALL; CHANGES → builder → gate → reviewers
 approver (auto)   → APPROVE: sync origin/<base>, gate, gh pr merge
@@ -61,6 +61,7 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/execution-routing.json           default-off size/execution classifier and local fallback
 <repo>/factory/bin/mcp_policy.py               shared MCP policy validation and literal argv
 <repo>/factory/bin/job                         the only writer of job.json
+<repo>/factory/bin/pr-body                     deterministic PR descriptions from current evidence
 <repo>/factory/bin/ferment                     argv-safe high-complexity build launcher
 <repo>/factory/bin/gate                        runs checks.sh in a worktree → round-N/checks.md
 <repo>/factory/bin/route                       reviewers and optional execution decision
@@ -401,6 +402,18 @@ replacement run for it. A complete/abandoned Ferment is never reattached. Its
 valid `build.md` proceeds normally; missing or malformed artifacts use the shared
 failure and escalation handling. Never fall back to the ordinary builder after
 any Ferment launch or execution failure.
+
+Both build paths use the same builder contract to write `build.md` and run
+`factory/bin/pr-body` on every round. The generated body creates the initial
+draft PR; later rounds replace it through `gh pr edit --body-file`, rather than
+only pushing. It retains one primary `Closes #<issue>` line and combines the
+spec's summary, the committed three-dot file diff and current validation
+evidence. Dedicated spec sections supply substantive breaking changes,
+migration steps and related issues, while optional build evidence supplies only
+existing absolute-URL or committed repository-relative screenshots. The helper
+never infers coverage metrics, creates additional closing directives from
+related issues, captures/uploads/stores screenshots, or calls an AI service.
+Generation or GitHub update failures must not produce `STATUS: READY`.
 
 On an agent/launcher failure or missing or malformed `build.md`, use the shared
 failure procedure with stage `build` and resume the same build path. When it
