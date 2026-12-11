@@ -26,6 +26,7 @@ def main():
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
     with create_server(port=args.port, db_path=args.db) as server:
+        server.start_engine()
         host, port = server.server_address
         url = f"http://{host}:{port}/"
         print(f"Kimchi Factory: {url}", flush=True)
