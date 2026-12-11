@@ -124,8 +124,10 @@ The registry is optional. If `factory/repos.json` is absent, the dashboard reads
 | Spec | Writing specification |
 | Build | Implementing code |
 | Review | Code review in progress |
+| Needs Info | Waiting for the author to answer a question |
 | Needs Human | **Your turn** - merge PR or give feedback |
-| Done | Merged or rejected |
+| Rejected | Rejected by the factory or a human |
+| Done | Merged |
 
 Factory issues also have a **Cost** text field, displayed in USD (for example, `$1.23`). The local factory publishes its API-equivalent job cost as the job advances, and the board workflow refreshes the field from the resulting issue comment.
 
