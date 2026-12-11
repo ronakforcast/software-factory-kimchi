@@ -381,6 +381,11 @@ factory/
   brain.md                    operator-curated agent memory injected into every launch
   workspace.json              isolated workspace resources, egress, and secret reference
   requirements.txt            pinned synchronous WebSocket client
+  scorers/                    rubric-based LLM-as-a-judge scoring knobs and helpers
+    efficiency.json           efficiency rubric: threshold and batch sampling rate
+    test-quality.json         test-quality rubric: threshold and batch sampling rate
+    policy.json               minimum_failures, judge model, quote and prompt caps
+    scoring.py                pure scoring pieces shared by bin/job and bin/self-improve
   tests/test_mcp.py           offline MCP usage and transcript tests
   tests/test_workspace.py     offline workspace lifecycle and security tests
   tests/test_brain.py         offline brain injection, write-gate, and freshness tests
@@ -395,9 +400,31 @@ factory/
   bin/gate                    reconstructs the job tree remotely → round-N/checks.md
   bin/route                   reviewers plus optional size/execution classification
   bin/reviewer_routing.py     glob rules, path selection and routing reasons (no state writes)
+  bin/self-improve            aggregates failing scores into one improvement PR
   dashboard.html              the board
   repos.json                 optional read-only registry of local checkouts
 ```
+
+### Scoring and self-improvement
+
+`job score [<job>...]` grades finished jobs' controlled session transcripts
+(`factory/jobs/<id>/sessions/**/*.jsonl`) with rubric-based LLM-as-a-judge
+calls and writes `scores.json` in the job dir; `job.json` is never written by
+scoring, and judge transcripts under `sessions/judge/` are excluded from
+digests so re-scoring never grades its own output. Naming a job scores it
+regardless of sampling; with no arguments each rubric's `sampling_rate`
+decides deterministically which finished jobs run in batch.
+
+`factory/bin/self-improve` aggregates failing rubric entries across
+`factory/jobs/*/scores.json`. Below `minimum_failures` it only reports; at or
+above the threshold it opens one draft `self-improve/<UTC date>` PR with a
+committed proposal document, evidence links, and redacted, length-bounded
+quotes — one improvement PR at a time, and never a change to a protected
+path: the PR proposes; a human applies.
+
+**The operator schedules the loop** — there is no built-in scheduler, daemon,
+or watcher. Run `factory/bin/self-improve` from cron/launchd or by hand; see
+README.md for examples.
 
 Serve the static dashboard from the registered checkouts' common ancestor to
 aggregate their job state on one board; it does not run jobs in those checkouts.
