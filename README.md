@@ -243,6 +243,55 @@ Open `http://localhost:8000/alpha/factory/dashboard.html`. The browser refreshes
 
 The registry is optional. If `factory/repos.json` is absent, the dashboard reads only its existing relative `jobs/` directory and keeps the single-repository card appearance without repository labels. When a registry is present it is authoritative, so include the current checkout explicitly.
 
+### Local analytics snapshot
+
+Generate `factory/metrics.json` before opening the **Analytics** view:
+
+```bash
+# Defaults resolve relative to this executable's checkout, from any current directory.
+factory/bin/metrics
+
+# Explicit offline input/output and deterministic generation time:
+factory/bin/metrics \
+  --jobs-dir /path/to/factory/jobs \
+  --output /path/to/factory/metrics.json \
+  --now 2026-01-01T00:00:00Z
+```
+
+The standard-library command only reads retained `job.json`, `decision.md`, and `feedback-*.md` files. It makes no network calls, takes no job locks, synchronizes no costs, and atomically replaces only the requested snapshot. `--now` accepts a timezone-aware ISO 8601/RFC 3339 timestamp and is intended for deterministic tests. The generated `factory/metrics.json` is gitignored local runtime state; do not commit retained job history.
+
+Serve the dashboard as above and open `http://localhost:8000/alpha/factory/dashboard.html#analytics`. **Reload snapshot** re-fetches with `cache: 'no-store'`; it does **not** regenerate data or change jobs. Run the CLI again to refresh values. Every source's generation timestamp is shown, snapshots older than 24 hours produce a stale warning, and missing or invalid snapshots leave the jobs board usable with a reload retry path.
+
+For multiple registered checkouts, regenerate each one independently:
+
+```bash
+(cd /path/to/alpha && factory/bin/metrics)
+(cd /path/to/beta && factory/bin/metrics)
+```
+
+A checkout registration reads `<path>/factory/metrics.json`. A direct jobs-directory registration tries its parent `../metrics.json` (normally `<path>/factory/jobs/../metrics.json`); if that parent snapshot is unavailable, run the command with an appropriate `--output` or register the checkout instead. Missing sources are reported as incomplete coverage, never as zero-history repositories. Available snapshots are combined by summing raw counts, numerators, denominators, eligible jobs, and USD totals before rates and means are recomputed—never by averaging repository percentages or averages.
+
+Analytics reports:
+
+- Started and completed issue-processing records independently by UTC day and ISO week. Only `merged` and `rejected` jobs with valid `ended` timestamps are completions; a waiting `ended` timestamp is not.
+- Merged/rejected outcomes over terminal jobs, with weekly trends attributed to valid terminal `ended` weeks. Terminal legacy jobs without `ended` remain in all-time outcomes but are excluded from completion buckets.
+- API-equivalent cumulative USD by recorded intake complexity (`low`, `medium`, `high`, or `unknown`), including valid zero and active-job costs. Weekly cost trends describe the cumulative cost of jobs **started** in that cohort at generation time, not spend incurred during that week. Active and waiting costs are partial. Unknown cost is excluded rather than converted to zero.
+- Observed human intervention from the union of current `needs-human`, a first-line `ESCALATE` decision, and retained feedback files. `needs-info` and `APPROVE` alone do not count. Rates are observed through snapshot generation over readable retained jobs, not predictions of eventual intervention.
+- The current/final recorded nonnegative integer round, including zero and an explicit unknown bucket. This is not a count of completed reviews or rounds to success.
+
+The current-week summary uses the latest loaded snapshot's ISO week and shows zero counts or null undefined rates honestly. Missing/invalid fields exclude only dependent calculations; there are no synthetic historical buckets or timestamp backfills. Coverage tables and bounded warnings show malformed jobs and per-metric exclusions.
+
+**Export JSON** and **Export CSV** download the exact combined analytics currently displayed, including source timestamps, raw values, unknown groups, and coverage warnings. Neither export writes to a server or GitHub. CSV is stable long form with the header `source,section,period,group,metric,value`; undefined values are empty cells and commas, quotes, and CR/LF are quoted. Temporary browser object URLs are revoked after download.
+
+Retained snapshots cannot reconstruct deleted/duplicated issue history, stage-transition timing, time per stage, or actual per-model usage/pricing. Aggregate `tokens_total` is not a model breakdown. Costs are not cloud or infrastructure spend.
+
+Run the focused offline analytics tests, or the complete suite (Node is required for dashboard helpers):
+
+```bash
+python3 -m unittest factory.tests.test_metrics factory.tests.test_metrics_dashboard -v
+python3 -m unittest discover -s factory/tests -v
+```
+
 ## Remote Workspace gates
 
 The gate runs in an isolated [Kimchi Remote

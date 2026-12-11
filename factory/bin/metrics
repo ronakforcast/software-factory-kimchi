@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""Generate a deterministic, read-only analytics snapshot of retained factory jobs.
+
+Only the Python standard library is used. Job files and evidence are never changed.
+"""
+
+import argparse
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import tempfile
+
+SCHEMA_VERSION = 1
+TERMINAL_STAGES = {"merged", "rejected"}
+COMPLEXITIES = ("low", "medium", "high", "unknown")
+MAX_WARNING_JOB_IDS = 20
+
+WARNING_MESSAGES = {
+    "unreadable_jobs": "Malformed or unreadable job.json files were skipped; healthy jobs remain included.",
+    "invalid_started": "Jobs with a missing or invalid started timestamp were excluded from calendar and started-cohort metrics.",
+    "terminal_without_ended": "Terminal jobs without a valid ended timestamp remain in all-time outcomes but are excluded from completion buckets.",
+    "invalid_cost": "Jobs with a missing, invalid, negative, or non-finite cost_usd were excluded only from cost aggregates.",
+    "invalid_round": "Jobs with a missing, negative, non-integer, or otherwise invalid round are counted as unknown round and excluded from the valid-round distribution.",
+    "unreadable_evidence": "Intervention evidence that could not be read was treated as unavailable; other job facts were preserved.",
+}
+
+
+def parse_timestamp(value):
+    """Return an aware UTC datetime, or None for an invalid timestamp."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def rfc3339(value):
+    value = value.astimezone(timezone.utc)
+    timespec = "microseconds" if value.microsecond else "seconds"
+    return value.isoformat(timespec=timespec).replace("+00:00", "Z")
+
+
+def iso_week(value):
+    iso = value.date().isocalendar()
+    return f"{iso.year:04d}-W{iso.week:02d}"
+
+
+def week_boundaries(label):
+    year, week = int(label[:4]), int(label[6:])
+    monday = datetime.fromisocalendar(year, week, 1).date()
+    sunday = datetime.fromisocalendar(year, week, 7).date()
+    return monday.isoformat(), sunday.isoformat()
+
+
+def rate(numerator, denominator):
+    return {
+        "numerator": numerator,
+        "denominator": denominator,
+        "value": numerator / denominator if denominator else None,
+    }
+
+
+def outcomes(merged=0, rejected=0):
+    terminal = merged + rejected
+    return {
+        "merged": merged,
+        "rejected": rejected,
+        "terminal": terminal,
+        "merged_rate": rate(merged, terminal),
+        "rejected_rate": rate(rejected, terminal),
+    }
+
+
+def empty_cost_groups():
+    return {name: {"costs": [], "partial_jobs": 0} for name in COMPLEXITIES}
+
+
+def clean_number(value):
+    """Keep totals JSON-finite and normalize negative zero."""
+    if value == 0:
+        return 0.0
+    if not math.isfinite(value):
+        raise ValueError("cost aggregate exceeded finite JSON numeric range")
+    return value
+
+
+def finalize_cost_groups(groups):
+    result = {}
+    for name in COMPLEXITIES:
+        entry = groups[name]
+        count = len(entry["costs"])
+        total = clean_number(math.fsum(entry["costs"]))
+        result[name] = {
+            "eligible_jobs": count,
+            "partial_jobs": entry["partial_jobs"],
+            "total_usd": total,
+            "mean_usd": clean_number(total / count) if count else None,
+        }
+    return result
+
+
+def cost_section(groups):
+    return {
+        "currency": "USD",
+        "basis": "API-equivalent cumulative job cost at snapshot generation; active and waiting job costs are partial.",
+        "active_costs_are_partial": True,
+        "groups": finalize_cost_groups(groups),
+    }
+
+
+def empty_intervention():
+    return {"interventions": 0, "retained_jobs": 0}
+
+
+def finalize_intervention(entry):
+    interventions = entry["interventions"]
+    retained = entry["retained_jobs"]
+    return {
+        "interventions": interventions,
+        "retained_jobs": retained,
+        "rate": rate(interventions, retained),
+        "basis": "Observed intervention evidence up to snapshot generation, not eventual lifetime need.",
+    }
+
+
+def finalize_rounds(distribution, unknown):
+    valid = {str(key): distribution[key] for key in sorted(distribution)}
+    return {
+        "eligible_jobs": sum(valid.values()),
+        "unknown_rounds": unknown,
+        "distribution": valid,
+        "basis": "Current or final recorded round, not completed reviews or rounds to success.",
+    }
+
+
+def period_record(label, **values):
+    monday, sunday = week_boundaries(label)
+    return {"period": label, "week_start": monday, "week_end": sunday, **values}
+
+
+def warning(code, job_ids):
+    job_ids = sorted(set(job_ids))
+    return {
+        "code": code,
+        "message": WARNING_MESSAGES[code],
+        "job_ids": job_ids[:MAX_WARNING_JOB_IDS],
+        "omitted_job_ids": max(0, len(job_ids) - MAX_WARNING_JOB_IDS),
+        "excluded_jobs": len(job_ids),
+    }
+
+
+def has_intervention(job_path, job, unreadable_evidence):
+    if job.get("stage") == "needs-human":
+        return True
+    decision = job_path / "decision.md"
+    try:
+        if decision.is_file() and decision.read_text(encoding="utf-8").splitlines()[0].strip() == "ESCALATE":
+            return True
+    except IndexError:
+        pass
+    except (OSError, UnicodeError):
+        unreadable_evidence.append(job_path.name)
+    try:
+        if any(path.is_file() for path in job_path.glob("feedback-*.md")):
+            return True
+    except OSError:
+        unreadable_evidence.append(job_path.name)
+    return False
+
+
+def build_snapshot(jobs_dir, generated_at):
+    """Read jobs_dir and return the complete JSON-serializable snapshot."""
+    jobs_dir = Path(jobs_dir).expanduser().resolve()
+    generated = parse_timestamp(generated_at)
+    if generated is None:
+        raise ValueError("generation time must be a timezone-aware RFC 3339/ISO 8601 timestamp")
+
+    started_days = Counter()
+    completed_days = Counter()
+    started_weeks = Counter()
+    completed_weeks = Counter()
+    outcome_weeks = defaultdict(lambda: [0, 0])
+    cost_all = empty_cost_groups()
+    cost_weeks = defaultdict(empty_cost_groups)
+    intervention_all = empty_intervention()
+    intervention_weeks = defaultdict(empty_intervention)
+    rounds_all = Counter()
+    unknown_rounds_all = 0
+    rounds_weeks = defaultdict(Counter)
+    unknown_rounds_weeks = Counter()
+    complexity_coverage = {name: 0 for name in COMPLEXITIES}
+
+    warning_ids = defaultdict(list)
+    discovered = 0
+    readable = 0
+    started_eligible = 0
+    terminal_ended_eligible = 0
+    terminal_without_ended = 0
+    cost_eligible = 0
+    round_eligible = 0
+    merged_all = 0
+    rejected_all = 0
+
+    job_files = sorted(jobs_dir.glob("*/job.json"), key=lambda path: path.parent.name) if jobs_dir.is_dir() else []
+    for job_file in job_files:
+        discovered += 1
+        job_id = job_file.parent.name
+        try:
+            job = json.loads(job_file.read_text(encoding="utf-8"))
+            if not isinstance(job, dict):
+                raise ValueError("job.json must contain an object")
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+            warning_ids["unreadable_jobs"].append(job_id)
+            continue
+        readable += 1
+
+        started = parse_timestamp(job.get("started"))
+        started_day = started.date().isoformat() if started else None
+        started_week = iso_week(started) if started else None
+        if started:
+            started_eligible += 1
+            started_days[started_day] += 1
+            started_weeks[started_week] += 1
+        else:
+            warning_ids["invalid_started"].append(job_id)
+
+        stage = job.get("stage")
+        terminal = stage in TERMINAL_STAGES
+        if terminal:
+            if stage == "merged":
+                merged_all += 1
+            else:
+                rejected_all += 1
+            ended = parse_timestamp(job.get("ended"))
+            if ended:
+                terminal_ended_eligible += 1
+                ended_day = ended.date().isoformat()
+                ended_week = iso_week(ended)
+                completed_days[ended_day] += 1
+                completed_weeks[ended_week] += 1
+                outcome_weeks[ended_week][0 if stage == "merged" else 1] += 1
+            else:
+                terminal_without_ended += 1
+                warning_ids["terminal_without_ended"].append(job_id)
+
+        intake = job.get("intake")
+        complexity = intake.get("complexity") if isinstance(intake, dict) else None
+        if complexity not in ("low", "medium", "high"):
+            complexity = "unknown"
+        complexity_coverage[complexity] += 1
+
+        cost = job.get("cost_usd")
+        valid_cost = isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(cost) and cost >= 0
+        if valid_cost:
+            cost_eligible += 1
+            numeric_cost = float(cost)
+            cost_all[complexity]["costs"].append(numeric_cost)
+            if not terminal:
+                cost_all[complexity]["partial_jobs"] += 1
+            if started_week:
+                cost_weeks[started_week][complexity]["costs"].append(numeric_cost)
+                if not terminal:
+                    cost_weeks[started_week][complexity]["partial_jobs"] += 1
+        else:
+            warning_ids["invalid_cost"].append(job_id)
+
+        recorded_round = job.get("round")
+        valid_round = type(recorded_round) is int and recorded_round >= 0
+        if valid_round:
+            round_eligible += 1
+            rounds_all[recorded_round] += 1
+            if started_week:
+                rounds_weeks[started_week][recorded_round] += 1
+        else:
+            unknown_rounds_all += 1
+            warning_ids["invalid_round"].append(job_id)
+            if started_week:
+                unknown_rounds_weeks[started_week] += 1
+
+        intervention = has_intervention(job_file.parent, job, warning_ids["unreadable_evidence"])
+        intervention_all["retained_jobs"] += 1
+        intervention_all["interventions"] += int(intervention)
+        if started_week:
+            intervention_weeks[started_week]["retained_jobs"] += 1
+            intervention_weeks[started_week]["interventions"] += int(intervention)
+
+    all_days = sorted(set(started_days) | set(completed_days))
+    all_weeks = sorted(set(started_weeks) | set(completed_weeks))
+    outcome_periods = sorted(outcome_weeks)
+    started_cohort_periods = sorted(started_weeks)
+
+    current_label = iso_week(generated)
+    current_outcome = outcome_weeks.get(current_label, [0, 0])
+    current_intervention = intervention_weeks.get(current_label, empty_intervention())
+    current_rounds = rounds_weeks.get(current_label, Counter())
+    current_unknown_rounds = unknown_rounds_weeks[current_label]
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_at": rfc3339(generated),
+        "source": {
+            "jobs_dir": str(jobs_dir),
+            "discovered_jobs": discovered,
+            "readable_jobs": readable,
+            "skipped_jobs": discovered - readable,
+        },
+        "coverage": {
+            "started": {"eligible": started_eligible, "excluded": readable - started_eligible},
+            "outcome_completion": {
+                "terminal_jobs": merged_all + rejected_all,
+                "eligible": terminal_ended_eligible,
+                "excluded": terminal_without_ended,
+            },
+            "complexity": complexity_coverage,
+            "cost": {"eligible": cost_eligible, "excluded": readable - cost_eligible},
+            "intervention": {"eligible": readable, "excluded": 0},
+            "round": {"eligible": round_eligible, "excluded": readable - round_eligible, "unknown": readable - round_eligible},
+        },
+        "warnings": [warning(code, warning_ids[code]) for code in sorted(warning_ids)],
+        "throughput": {
+            "all_time": {"started": started_eligible, "completed": sum(completed_days.values())},
+            "by_day": [
+                {"period": day, "started": started_days[day], "completed": completed_days[day]}
+                for day in all_days
+            ],
+            "by_week": [
+                period_record(week, started=started_weeks[week], completed=completed_weeks[week])
+                for week in all_weeks
+            ],
+        },
+        "outcomes": {
+            "all_time": outcomes(merged_all, rejected_all),
+            "by_week": [
+                period_record(week, **outcomes(*outcome_weeks[week]))
+                for week in outcome_periods
+            ],
+        },
+        "cost_by_complexity": {
+            "all_time": cost_section(cost_all),
+            "by_week": [
+                period_record(week, **cost_section(cost_weeks[week]))
+                for week in started_cohort_periods
+            ],
+        },
+        "intervention": {
+            "all_time": finalize_intervention(intervention_all),
+            "by_week": [
+                period_record(week, **finalize_intervention(intervention_weeks[week]))
+                for week in started_cohort_periods
+            ],
+        },
+        "rounds": {
+            "all_time": finalize_rounds(rounds_all, unknown_rounds_all),
+            "by_week": [
+                period_record(week, **finalize_rounds(rounds_weeks[week], unknown_rounds_weeks[week]))
+                for week in started_cohort_periods
+            ],
+        },
+        "current_week": period_record(
+            current_label,
+            throughput={"started": started_weeks[current_label], "completed": completed_weeks[current_label]},
+            outcomes=outcomes(*current_outcome),
+            cost_by_complexity=cost_section(cost_weeks[current_label]),
+            intervention=finalize_intervention(current_intervention),
+            rounds=finalize_rounds(current_rounds, current_unknown_rounds),
+        ),
+    }
+
+
+def write_snapshot(snapshot, output):
+    """Atomically replace output with deterministic JSON, leaving no temp files."""
+    output = Path(output).expanduser().resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(snapshot, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=output.parent, prefix=f".{output.name}.", delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, output)
+    finally:
+        if temporary is not None and temporary.exists():
+            temporary.unlink()
+
+
+def main(argv=None):
+    factory = Path(__file__).resolve().parent.parent
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--jobs-dir", type=Path, default=factory / "jobs",
+                        help="retained jobs directory (default: <this checkout>/factory/jobs)")
+    parser.add_argument("--output", type=Path, default=factory / "metrics.json",
+                        help="snapshot to atomically replace (default: <this checkout>/factory/metrics.json)")
+    parser.add_argument("--now", help="injected timezone-aware generation time for deterministic offline tests")
+    args = parser.parse_args(argv)
+    now = args.now or rfc3339(datetime.now(timezone.utc))
+    try:
+        snapshot = build_snapshot(args.jobs_dir, now)
+        write_snapshot(snapshot, args.output)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    print(f"Wrote {Path(args.output).expanduser().resolve()} from {snapshot['source']['readable_jobs']} readable jobs")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
