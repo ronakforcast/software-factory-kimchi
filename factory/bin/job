@@ -34,12 +34,12 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import notifications
-
 REPO = Path(__file__).resolve().parents[2]
 FACTORY = REPO / "factory"
 JOBS = FACTORY / "jobs"
 BIN = FACTORY / "bin"
+sys.path.insert(0, str(BIN))
+import notifications
 CONFIG = json.loads((FACTORY / "config.json").read_text())
 RETRIES = FACTORY / "retries.json"
 BUDGET = FACTORY / "budget.json"
