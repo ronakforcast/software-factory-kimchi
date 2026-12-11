@@ -17,9 +17,6 @@
         "files.pythonhosted.org:443"
       ]
     },
-    "initScript": "set -eu\nmkdir -p /tmp/factory-ci\n",
-    "secretMappings": {
-      "GITHUB_TOKEN": "${KIMCHI_GITHUB_TOKEN_SECRET_ID}"
-    }
+    "initScript": "set -eu\nmkdir -p /tmp/factory-ci\n"
   }
 }

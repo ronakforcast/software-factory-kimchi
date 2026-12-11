@@ -108,29 +108,35 @@ The registry is optional. If `factory/repos.json` is absent, the dashboard reads
 
 ## Remote Workspace gates
 
-The gate is **remote-only**: `factory/bin/gate` uses `factory/bin/workspace.py`
-to reconcile the `factory-ci` template, create one isolated [Kimchi Remote
-Workspace](https://docs.kimchi.dev/docs/coding-workspaces-api.md), reconstruct
-the exact job tree from the configured base plus a binary patch, verify its Git
-tree, and run the main checkout's `factory/checks.sh`. Provisioning, cloning,
-patching, tree-verification, execution, and cleanup failures fail the gate;
-there is no local-check fallback.
+The gate runs in an isolated [Kimchi Remote
+Workspace](https://docs.kimchi.dev/docs/coding-workspaces-api.md) when
+`KIMCHI_API_KEY` and `KIMCHI_ORG_ID` are set, and **falls back to the local
+worktree** otherwise. The remote path reconciles the `factory-ci` template,
+creates one workspace, reconstructs the exact job tree from the configured base
+plus a binary patch, verifies its Git tree, and runs the main checkout's
+`factory/checks.sh`. Provisioning, cloning, patching, tree-verification,
+execution, and cleanup failures fail the gate.
 
-Install the host dependency and configure the three required environment
-variables:
+Install the host dependency and configure the environment:
 
 ```bash
 python3 -m pip install -r factory/requirements.txt
 export KIMCHI_API_KEY=<workspace-management-api-key>
 export KIMCHI_ORG_ID=<organization-id>
+```
+
+For **private repositories**, also pre-create a Kimchi Remote Credential with a
+read-capable GitHub token and set:
+
+```bash
 export KIMCHI_GITHUB_TOKEN_SECRET_ID=<pre-created-kimchi-secret-uuid>
 ```
 
-Pre-create that Kimchi secret with a read-capable GitHub token. The API identity
-needs the organization **Owner** or **Member** permissions for workspaces. The
-secret mapping injects its value into the remote workspace as `GITHUB_TOKEN`;
-the gate never copies the host's `GITHUB_TOKEN` or sends its Kimchi API key to
-the workspace. The US API endpoint is
+Then add `"secretMappings": {"GITHUB_TOKEN": "${KIMCHI_GITHUB_TOKEN_SECRET_ID}"}`
+back to `factory/workspace.json`. Public repositories need no token: the
+workspace clones anonymously. The API identity needs organization **Owner** or
+**Member** permissions for workspaces; keys without template permission create
+workspaces directly from the spec. The US API endpoint is
 `https://api.cast.ai/ai-optimizer/v1beta`.
 
 `factory/workspace.json` requests 2 CPU, 4 GiB memory, and 20 GiB storage. Its

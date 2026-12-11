@@ -58,8 +58,7 @@ def protected_changes(worktree):
 
 
 def remote_configured():
-    return all(os.environ.get(name) for name in
-               ("KIMCHI_API_KEY", "KIMCHI_ORG_ID", "KIMCHI_GITHUB_TOKEN_SECRET_ID"))
+    return all(os.environ.get(name) for name in ("KIMCHI_API_KEY", "KIMCHI_ORG_ID"))
 
 
 def run_checks(worktree, log_path, job_id="unknown"):

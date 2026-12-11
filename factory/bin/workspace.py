@@ -77,7 +77,7 @@ def load_config(path, environ=None):
         raise WorkspaceError("workspace.json: description must be a non-empty string")
     spec = config["spec"]
     allowed_spec = {"resources", "dependencies", "egressPolicy", "initScript", "files", "secretMappings"}
-    required_spec = {"resources", "dependencies", "egressPolicy", "initScript", "secretMappings"}
+    required_spec = {"resources", "dependencies", "egressPolicy", "initScript"}
     if not isinstance(spec, dict) or not required_spec <= set(spec) or set(spec) - allowed_spec:
         raise WorkspaceError("workspace.json: invalid or unknown spec fields")
     resources = spec["resources"]
@@ -100,15 +100,15 @@ def load_config(path, environ=None):
         or egress["allowed"] != REQUIRED_REGISTRIES
     ):
         raise WorkspaceError("workspace.json: insecure or incomplete registry egress policy")
-    mappings = spec["secretMappings"]
-    if not isinstance(mappings, dict) or not mappings:
-        raise WorkspaceError("workspace.json: secretMappings must be a non-empty object")
+    mappings = spec.get("secretMappings", {})
+    if not isinstance(mappings, dict):
+        raise WorkspaceError("workspace.json: secretMappings must be an object")
     for key, value in mappings.items():
         if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", key):
             raise WorkspaceError("workspace.json: invalid secret mapping environment variable")
         if not isinstance(value, str) or not re.fullmatch(r"\$\{[A-Z_][A-Z0-9_]*\}", value):
             raise WorkspaceError("workspace.json: secret mappings must use ${...} references")
-    if mappings.get("GITHUB_TOKEN") != "${KIMCHI_GITHUB_TOKEN_SECRET_ID}":
+    if mappings.get("GITHUB_TOKEN") not in (None, "${KIMCHI_GITHUB_TOKEN_SECRET_ID}"):
         raise WorkspaceError("workspace.json: GITHUB_TOKEN must reference KIMCHI_GITHUB_TOKEN_SECRET_ID")
     if "files" in spec:
         files = spec["files"]
@@ -118,7 +118,10 @@ def load_config(path, environ=None):
             raise WorkspaceError("workspace.json: files must contain string paths and contents")
         if any(re.search(r"(?i)(credential|secret|token|\.npmrc|\.netrc|id_rsa|authorization)", key) for key in files):
             raise WorkspaceError("workspace.json: credential files are not allowed")
-    missing = [name for name in ("KIMCHI_API_KEY", "KIMCHI_ORG_ID", SECRET_NAME) if not environ.get(name)]
+    required_env = ["KIMCHI_API_KEY", "KIMCHI_ORG_ID"]
+    if mappings.get("GITHUB_TOKEN"):
+        required_env.append(SECRET_NAME)
+    missing = [name for name in required_env if not environ.get(name)]
     if missing:
         raise WorkspaceError("missing required environment variables: " + ", ".join(missing))
     gpu = environ.get("KIMCHI_CI_GPU", "0")
@@ -179,7 +182,8 @@ class ApiClient:
             self._url(path, query),
             data=data,
             method=method,
-            headers={"X-API-Key": self.api_key, "Accept": "application/json", "Content-Type": "application/json"},
+            headers={"X-API-Key": self.api_key, "Accept": "application/json",
+                     "Content-Type": "application/json", "User-Agent": "factory-gate/1.0"},
         )
         try:
             with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as response:
@@ -240,7 +244,9 @@ class ApiClient:
 
     def create_workspace(self, config, job_id, commit, gpu, secret_id):
         spec = template_spec(config["spec"])
-        spec["secretMappings"] = {"GITHUB_TOKEN": secret_id}
+        mappings = config["spec"].get("secretMappings") or {}
+        if mappings:
+            spec["secretMappings"] = {key: secret_id for key in mappings}
         if gpu == "1":
             spec["resources"]["gpu"] = "1"
         response = self.request(
@@ -284,6 +290,8 @@ def template_spec(spec):
 
 
 def _worker_urls(uri, session_name=None):
+    if isinstance(uri, str) and uri and not uri.startswith("wss://"):
+        uri = "wss://" + uri
     parsed = urllib.parse.urlsplit(uri)
     if parsed.scheme != "wss" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise WorkspaceError("workspace returned an invalid worker URI")
@@ -487,9 +495,14 @@ def run_checks(worktree, checks, base_branch="main", job_id="unknown", environ=N
         config = load_config(Path(checks).with_name("workspace.json"), environ)
         base, tree, commit, origin, patch = _source(worktree, base_branch)
         client = ApiClient(environ["KIMCHI_API_KEY"], environ["KIMCHI_ORG_ID"])
-        client.reconcile_template(config)
+        try:
+            client.reconcile_template(config)
+        except WorkspaceError as exc:
+            # Keys without template permission can still create workspaces from spec.
+            if "HTTP 403" not in str(exc):
+                raise
         workspace_id = client.create_workspace(
-            config, job_id, commit, environ.get("KIMCHI_CI_GPU", "0"), environ[SECRET_NAME]
+            config, job_id, commit, environ.get("KIMCHI_CI_GPU", "0"), environ.get(SECRET_NAME)
         )
         last_run["workspace_id"] = workspace_id
         token = client.exchange_token(workspace_id)
