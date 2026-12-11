@@ -1,6 +1,7 @@
 # Software Factory runtime state
 /factory/jobs/
 /.worktrees/
+/.kimchi/ferments/
 
 # macOS
 .DS_Store

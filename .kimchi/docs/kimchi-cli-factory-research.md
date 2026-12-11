@@ -60,7 +60,15 @@ KIMCHI_PERMISSIONS=auto kimchi -p "<task>" --ferment-oneshot
 - Creates ferment, scopes automatically, executes without prompts
 - Always exits terminal (complete or abandoned)
 - State file: `.kimchi/ferments/<uuid>.json` (stable schema, inspectable)
-- `KIMCHI_ACTIVE_FERMENT=<id>` attaches at startup
+- `KIMCHI_ACTIVE_FERMENT=<id>` attaches a saved nonterminal run at startup
+
+The factory uses this only for `COMPLEXITY: high` builds. `factory/bin/ferment`
+passes the task as one literal argv element, adds `--approve`, the existing
+builder model, an absolute job session directory, and the complete builder
+contract through `--append-system-prompt`. Retries and orchestrator restarts use
+`--resume` to attach the saved nonterminal UUID; a new build round does not.
+Terminal runs are never reattached, artifacts are still verified by the normal
+gate, and a failed Ferment never falls back to the ordinary builder.
 
 ## Remote Workspaces API
 

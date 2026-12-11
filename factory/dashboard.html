@@ -62,6 +62,8 @@
   .running-details { display: grid; gap: 4px; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); font-family: var(--mono); font-size: 10.5px; }
   .running-detail { display: flex; align-items: baseline; gap: 10px; }
   .running-detail > span:first-child { color: var(--faint); }
+  .ferment { margin-top: 8px; font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+  .ferment strong { color: var(--faint); font-weight: 400; margin-right: 8px; }
   .agents { display: flex; flex-wrap: wrap; gap: 2px 10px; }
 
   /* Board */
@@ -429,6 +431,17 @@ function links(job) {
   return out.join('')
 }
 
+function fermentLine(job) {
+  if (job.intake?.complexity !== 'high') return ''
+  const ferment = job.ferment || {}
+  const phase = ferment.phase || {}
+  const phaseName = phase.name || phase.description || phase.id
+  const phaseStatus = phase.status ? ` (${phase.status})` : ''
+  const details = phaseName ? `${phaseName}${phaseStatus}` : 'starting; waiting for state'
+  const grade = ferment.grade?.grade
+  return `<div class="ferment"><strong>Ferment</strong><span>${esc(details)}</span>${grade !== null && grade !== undefined ? `<span> · grade ${esc(grade)}</span>` : ''}</div>`
+}
+
 function card(job, rounds, runningNow = false) {
   const live = LIVE.has(job.stage)
   const human = job.stage === 'needs-human'
@@ -454,6 +467,7 @@ function card(job, rounds, runningNow = false) {
       <p class="feature">${esc(job.title)}</p>
       ${job.repoName ? `<div class="branch">${esc(job.repoName)}</div>` : ''}
       <div class="links">${links(job)}</div>
+      ${fermentLine(job)}
       ${runningNow ? `<div class="running-details">
         <div class="running-detail"><span>Stage</span><strong>${esc(job.stage)}</strong></div>
         <div class="running-detail"><span>Agent</span><span class="agents">${activeAgents(job)}</span></div>

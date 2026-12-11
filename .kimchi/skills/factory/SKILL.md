@@ -25,7 +25,8 @@ intake (fable)     → ACCEPT (scope possibly changed) | NEEDS-INFO | REJECT, po
 route (script)     → reviewers + models from risk/surfaces via config.json
 worktree           → factory/<job-id> from origin/<base>
 spec-writer (opus) → spec.md
-builder (opus)     → commits; the first push opens a draft PR "Closes #<n>"
+builder (opus)     → ordinary Agent, or high-complexity Ferment one-shot
+                     commits; the first push opens a draft PR "Closes #<n>"
 gate (script)      → checks.sh; FAIL → builder gets the log, no reviewers spawned
 reviewers (routed) → parallel, WAIT FOR ALL; CHANGES → builder → gate → reviewers
 approver (opus)    → APPROVE: sync origin/<base>, gate, gh pr merge
@@ -49,6 +50,7 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/retries.json                    execution retry budgets and initial backoff
 <repo>/factory/checks.sh                       the repo's checks; the gate runs it
 <repo>/factory/bin/job                         the only writer of job.json
+<repo>/factory/bin/ferment                     argv-safe high-complexity build launcher
 <repo>/factory/bin/gate                        runs checks.sh in a worktree → round-N/checks.md
 <repo>/factory/bin/route                       risk + surfaces → the job's agents
 <repo>/factory/jobs/<job-id>/job.json          state, cost_usd and tokens_total; the dashboard reads it
@@ -62,6 +64,7 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/jobs/<job-id>/decision.md                APPROVE or ESCALATE
 <repo>/factory/jobs/<job-id>/feedback-<k>.md            the user's feedback on an escalated job
 <repo>/.worktrees/<job-id>/                    the job's worktree, on factory/<job-id>
+<repo>/.worktrees/<job-id>/.kimchi/ferments/   gitignored UUID state and event logs
 ```
 
 Read `job.json` with `cat` when you need a field. Read agents' files only by
@@ -71,9 +74,11 @@ agent and for the human, not for you. Your context has to last the whole run.
 ## Spawning agents
 
 Spawn every agent with the **Agent tool**, in the background (`run_in_background: true`),
-with `subagent_type` set to the agent's name from `.kimchi/agents/`. Every intake,
-spec-writer, builder, reviewer and approver launch uses Kimchi's absolute
-`--session-dir <repo>/factory/jobs/<job-id>/sessions` option. This also applies to
+with `subagent_type` set to the agent's name from `.kimchi/agents/`. The only exception
+is a high-complexity builder, which uses `factory/bin/ferment` as described under
+**build** below. Every intake, spec-writer, ordinary builder, reviewer and approver
+launch uses Kimchi's absolute `--session-dir <repo>/factory/jobs/<job-id>/sessions`
+option. The Ferment launcher supplies that same option itself. This also applies to
 resumed builders and every respawn after an orchestrator restart; create the directory
 first when resuming a pre-sessions job. Never ask agents to write progress files.
 Pass `model` from
@@ -93,7 +98,10 @@ For every newly started or resumed active job, start
 `factory/bin/job watch <job-id>` in the background. The watcher publishes
 immediately and then every 30 seconds, parses controlled session tool calls for
 best-effort file activity, and streams gate-only output to one trusted Progress
-comment and the GitHub Projects **Progress** text field. Its separate non-blocking
+comment and the GitHub Projects **Progress** text field. Each sync also reads a
+flagged job's gitignored Ferment UUID snapshot, saving its current phase/step and
+latest grade for both board cards; malformed or missing state never fails the
+job stage. The watcher's separate non-blocking
 watch lock makes duplicate starts harmless; it never holds the normal transition
 lock between ticks. It exits on `needs-info`, `needs-human`, `merged`, `rejected`
 or interruption, so completed and waiting jobs need no manually orphaned process.
@@ -117,9 +125,11 @@ Agents that open pages get ports. With `n` the job number (`004` → 4), the
 builder gets `5100 + 10n`, `reviewer-ux` `5101 + 10n` and `reviewer-ui`
 `5102 + 10n` (`ports` in `config.json`).
 
-Name the builder `builder-<id>`. Resume it with `resume_subagent` to that name
-when this session spawned it; otherwise spawn a new `builder` with that name.
-Start every message to it with `<header>` too.
+For an ordinary build, name the builder `builder-<id>`. Resume it with
+`resume_subagent` to that name when this session spawned it; otherwise spawn a new
+`builder` with that name. Start every message to it with `<header>` too. Low, medium
+and absent legacy `intake.complexity` always use this path. Reviewer routing still
+uses only risk and surfaces.
 
 ## Handling execution failures
 
@@ -190,12 +200,29 @@ When it returns a valid decision, read it:
 `spec.md`, use the shared failure procedure with stage `spec`. When it returns
 a valid spec, `factory/bin/job advance <id> build` and go to **build**.
 
-**build.** Spawn or resume `builder-<id>` with
-`<header> Build round <N>. Port: <port>.` plus what this round is for: the
-gate's `round-<N-1>/checks.md`, the reviews in `round-<N-1>/`, or
-`feedback-<k>.md`. On an agent failure or missing or malformed `build.md`, use
-the shared failure procedure with stage `build` and resume that builder. When
-it returns a valid build, read `build.md`'s first line:
+**build.** Build the task as `<header> Build round <N>. Port: <port>.` plus what
+this round is for: the gate's `round-<N-1>/checks.md`, the reviews in
+`round-<N-1>/`, or `feedback-<k>.md`. For low/medium or absent legacy complexity,
+spawn or resume `builder-<id>` with exactly that task.
+
+When `job.intake.complexity == "high"`, run `factory/bin/ferment <id>` instead,
+in the background, passing that exact task on stdin as data (never interpolate it
+into a shell command). The launcher supplies the builder contract through
+`--append-system-prompt`, uses literal argv in the job worktree, preserves Kimchi's
+nonzero exit status and runs job sync after the attempt. A new build round omits
+`--resume`, even when an earlier Ferment is terminal.
+
+For an execution retry or orchestrator restart within the same build execution,
+run `factory/bin/ferment <id> --resume` after job sync. A saved draft/planned/
+running/paused UUID is attached with `KIMCHI_ACTIVE_FERMENT`; never start a
+replacement run for it. A complete/abandoned Ferment is never reattached. Its
+valid `build.md` proceeds normally; missing or malformed artifacts use the shared
+failure and escalation handling. Never fall back to the ordinary builder after
+any Ferment launch or execution failure.
+
+On an agent/launcher failure or missing or malformed `build.md`, use the shared
+failure procedure with stage `build` and resume the same build path. When it
+returns a valid build, read `build.md`'s first line:
 
 - `STATUS: READY`: `factory/bin/job advance <id> gate`, then go to **gate**. If
   `advance` refuses (nothing pushed, no PR, a dirty tree), resume the builder
@@ -274,8 +301,9 @@ then moves the job to `merged`; stop any agents still running for it.
 
 **Resuming.** State lives in files, so a new session picks up where a dead one
 stopped. For a `resume` job, run its stage's step again: `intake` and `spec`
-respawn their agent; `build` spawns a new builder told it is resuming (it reads
-`build.md` and `git log` to see how far the last one got); `gate` runs the
+respawn their agent; `build` resumes its selected path: an ordinary builder is told it is resuming
+(it reads `build.md` and `git log`), while high complexity runs
+`factory/bin/ferment <id> --resume` to attach the saved nonterminal UUID; `gate` runs the
 gate; `review` spawns only the reviewers whose `review-<r>.md` is missing in
 the current round; `approve` respawns the approver; `merging` runs
 `factory/bin/job merge <id>`. A `needs-info` job the author has answered shows

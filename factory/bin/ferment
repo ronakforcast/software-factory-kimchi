@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Run one high-complexity factory build in Kimchi Ferment one-shot mode.
+
+Usage: ferment <job-id> [--resume] < build-task.txt
+
+The job sync command remains the only writer of job.json. --resume is for an
+interrupted execution, not a new gate/review/feedback build round.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+TERMINAL = {"complete", "abandoned"}
+NONTERMINAL = {"draft", "planned", "running", "paused"}
+
+
+def sync(job_id, repo):
+    return subprocess.run([str(repo / "factory" / "bin" / "job"), "sync", job_id],
+                          cwd=repo, check=False).returncode
+
+
+def main(argv=None, repo=REPO, task=None, sync_runner=sync):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("job_id")
+    parser.add_argument("--resume", action="store_true",
+                        help="attach the saved nonterminal UUID from the same execution")
+    args = parser.parse_args(argv)
+    repo = Path(repo).resolve()
+    job_dir = repo / "factory" / "jobs" / args.job_id
+    task = sys.stdin.read() if task is None else task
+
+    if sync_runner(args.job_id, repo) != 0:
+        print(f"ferment: couldn't sync {args.job_id} before launch", file=sys.stderr)
+        return 2
+    try:
+        job = json.loads((job_dir / "job.json").read_text())
+        worktree = Path(job["worktree"]).resolve()
+        saved = job.get("ferment") or {}
+    except (OSError, ValueError, KeyError) as e:
+        print(f"ferment: invalid job state for {args.job_id}: {e}", file=sys.stderr)
+        return 2
+    if (job.get("intake") or {}).get("complexity") != "high":
+        print(f"ferment: {args.job_id} is not flagged for Ferment", file=sys.stderr)
+        return 2
+
+    if args.resume and saved.get("status") in TERMINAL:
+        try:
+            status = (job_dir / "build.md").read_text().split("\n", 1)[0].strip()
+        except OSError:
+            status = None
+        if status not in {"STATUS: READY", "STATUS: BLOCKED"}:
+            print("ferment: terminal run has no valid build.md; use the existing build failure handling",
+                  file=sys.stderr)
+            sync_runner(args.job_id, repo)
+            return 2
+        sync_runner(args.job_id, repo)
+        return 0
+
+    env = os.environ.copy()
+    env["KIMCHI_PERMISSIONS"] = "auto"
+    env.pop("KIMCHI_ACTIVE_FERMENT", None)
+    if args.resume:
+        ferment_id = saved.get("id")
+        if saved.get("status") in NONTERMINAL and ferment_id:
+            env["KIMCHI_ACTIVE_FERMENT"] = ferment_id
+
+    sessions = (job_dir / "sessions").resolve()
+    sessions.mkdir(parents=True, exist_ok=True)
+    try:
+        builder_contract = (repo / ".kimchi" / "agents" / "builder.md").read_text()
+    except OSError as e:
+        print(f"ferment: couldn't read builder contract: {e}", file=sys.stderr)
+        return 2
+    command = [
+        "kimchi", "-p", task, "--ferment-oneshot", "--approve",
+        "--model", "kimchi-dev/kimi-k3.1-pro",
+        "--session-dir", str(sessions),
+        "--append-system-prompt", builder_contract,
+    ]
+    try:
+        result = subprocess.run(command, cwd=worktree, env=env, check=False)
+        returncode = result.returncode
+    except OSError as e:
+        print(f"ferment: couldn't invoke kimchi: {e}", file=sys.stderr)
+        returncode = 2
+    sync_status = sync_runner(args.job_id, repo)
+    return returncode if returncode != 0 else sync_status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

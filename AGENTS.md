@@ -90,9 +90,12 @@ its JSONL transcripts directly; older jobs without it are still supported.
 Start `factory/bin/job watch <job-id>` in the background whenever an active job
 starts or resumes. It syncs immediately and then every 30 seconds, publishing one
 updatable `<!-- factory:progress -->` issue comment and the existing cost comment.
-GitHub's trusted-comment workflow mirrors these to the **Progress** and **Cost**
-Project fields. The watch lock prevents duplicates without holding the transition
-lock, and the watcher exits when the job waits or finishes.
+For high-complexity builds, sync also persists the Ferment UUID, current phase/step
+and latest grade from the worktree's gitignored runtime snapshot; the shared board
+cards show that live state and tolerate missing or partial files. GitHub's
+trusted-comment workflow mirrors these to the **Progress** and **Cost** Project
+fields. The watch lock prevents duplicates without holding the transition lock,
+and the watcher exits when the job waits or finishes.
 
 **Progress** is best-effort activity inferred from `read`/`edit`/`write`/`bash`
 tool calls, the latest gate output or result, and a UTC heartbeat. File activity
@@ -120,7 +123,8 @@ route (script)    picks reviewers and models from config.json
         ▼
 spec-writer (opus) → spec.md
         ▼
-builder (opus) → commits, pushes, opens a draft PR "Closes #n"
+builder (opus) → ordinary Agent, or high-complexity one-shot Ferment
+                 commits, pushes, opens a draft PR "Closes #n"
         ▼            ▲
 gate (script) ─FAIL──┤  factory/checks.sh; no reviewer runs on a failing build
         ▼ PASS       │
@@ -153,6 +157,7 @@ factory/
   tests/test_workspace.py     offline workspace lifecycle and security tests
   bin/workspace.py            Kimchi API, source transport, remote PTY, and cleanup
   bin/job                     the only writer of job.json; refuses illegal moves; merges
+  bin/ferment                 literal-argv one-shot Ferment launcher for complex builds
   bin/gate                    reconstructs the job tree remotely → round-N/checks.md
   bin/route                   risk + surfaces → the job's reviewers and models
   dashboard.html              the board
@@ -169,7 +174,12 @@ same waiting/terminal exclusions as `factory/bin/job running()` and sums capacit
 from every registered checkout's `factory/config.json` on each poll (or the local
 `config.json` without a registry); unavailable or invalid config hides only the meter.
 `factory/bin/job` records cumulative `tokens_total` alongside `cost_usd` during its
-existing transcript scan and sync cadence.
+existing transcript scan and sync cadence. Intake records execution complexity
+independently of review risk. Only high-complexity builds use
+`factory/bin/ferment`, which runs Kimchi one-shot Ferment with literal argv and the
+normal builder contract; low/medium and legacy jobs retain ordinary Agent builds.
+Interrupted nonterminal runs resume the same UUID, while terminal runs and new
+rounds are never automatically reattached or replaced by a normal-builder fallback.
 
 Execution retries are separate from `max_rounds`: `factory/retries.json` sets
 an independent `max_retries` budget for each stage, with waits of 1, 2 and 4
