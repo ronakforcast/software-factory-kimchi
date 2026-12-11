@@ -34,7 +34,7 @@ GitHub Issue (labeled "factory")
    └────────┘
        │
        ▼
-   ┌────────┐  checks.sh + release-checks.sh (UI jobs)
+   ┌────────┐  checks-fast/slow.sh or checks.sh + release-checks.sh (UI jobs)
    │  Gate  │────────────→ Lint/Test/Build + E2E evidence
    └────────┘
        │
@@ -110,6 +110,66 @@ section are included only for absolute URLs or committed repository-relative
 images. The generator does not infer coverage metrics, capture screenshots,
 upload or store images, call an AI service, or preserve manual edits when the
 factory-owned body is regenerated.
+
+## Fast/slow check phases
+
+By default the gate runs `factory/checks.sh` once. A repo opts into a split by
+adding two sibling files in the **main checkout** (never on the branch — the
+branch cannot change the checks it is judged by):
+
+- `factory/checks-fast.sh` — cheap checks (lint, unit tests), run first;
+- `factory/checks-slow.sh` — expensive checks (integration, E2E), run only
+  when fast is absent or exited 0.
+
+With neither file present the gate runs `checks.sh` once, exactly as before. A
+missing phase is `not configured`, never a failure; a fast failure skips slow
+and never executes it. Both phases share one combined, incrementally flushed
+`round-N/checks.log` (phase markers, both outputs, the skip message), so live
+progress keeps working. `checks.md` keeps its `GATE:`/`COMMIT:`/`## Summary`/
+`## Protected paths` structure and gains summary lines with stable prefixes:
+`Fast checks: passed in …`, `Fast checks: failed with exit …`,
+`Fast checks: not configured`, `Slow checks: passed in …`,
+`Slow checks: failed with exit …`, `Slow checks: skipped (fast checks failed)`,
+`Slow checks: not configured`, plus the legacy `checks.sh …` line when no
+phase file exists. `GATE: PASS` still requires every configured phase to exit
+0 and no protected-path changes; gate exit codes stay 0 (PASS), 1 (FAIL),
+2 (execution error), and `--merge` keeps its `merge-checks.md`/`merge-checks.log`
+names and semantics. The slow E2E/agentic release tier runs after the phases,
+so a failing slow phase never starts it.
+
+## PR readiness verdict
+
+`factory/bin/job readiness <job> [--json]` is a read-only command that
+aggregates five lanes into one verdict, distinguishing "not run" from
+"passed":
+
+| Lane | Source | passed | not_run | failed |
+|------|--------|--------|---------|--------|
+| `gate` | current `round-N/checks.md` first line | `GATE: PASS` | missing file or round 0 | `GATE: FAIL` or any other header |
+| `reviews` | `round-N/review-<name>.md` per routed reviewer | `VERDICT: PASS` | missing file (or no reviewers routed) | `VERDICT: CHANGES` or malformed first line |
+| `protected_paths` | the gate's recorded `## Protected paths` section | `None changed.` | missing file or section | any listed path |
+| `pr` | `gh pr view <pr> --json state` | `OPEN`, `MERGED` | no PR yet | `CLOSED` or unknown state |
+| `ci` | the same call's `statusCheckRollup` | all checks green | no checks, pending or unrecognized checks | any failing check |
+
+Each lane reports exactly `passed`, `failed` or `not_run`; the overall
+`verdict` is `READY` only when every lane is `passed`, otherwise
+`NOT-READY`. Human output starts with `READINESS: READY` or
+`READINESS: NOT-READY`, followed by one `<lane>: <status> — <detail>` line per
+lane and indented per-reviewer lines. `--json` prints `{"job", "round",
+"verdict", "lanes"}` with per-reviewer entries under
+`lanes.reviews.reviewers`. Exit codes: 0 for `READY`, 1 for `NOT-READY`, 2 for
+an operational error (gh or filesystem). CI semantics are deliberately strict:
+a PR with no checks, or with pending checks, is `not_run`, never `passed`
+(every check on the PR is expected; there is no allowlist). The command never
+saves `job.json`, posts comments or adds labels.
+
+The verdict is persisted by `job sync` (which `job watch` runs every 30
+seconds) and by the `job advance` save path, so `factory/dashboard.html`
+renders a per-card readiness badge and lane summary and `factory/bin/board-sync`
+prints `readiness: <verdict>` in its output. A sync-time operational error is
+stored fail closed: `NOT-READY` with the affected lane `not_run` and a
+detail starting `error:`. The approver may read the verdict as optional
+context; it never replaces the approver's own APPROVE conditions.
 
 ## Post-intake execution routing
 
@@ -468,49 +528,6 @@ Run the complete offline coverage, including workflow wiring, with:
 python3 -m unittest discover -s factory/tests -p 'test_rollback.py' -v
 ```
 
-## Benchmark replay
-
-Before changing `factory/models.json`, measure the candidates.
-`factory/bin/benchmark` replays completed jobs with candidate
-builder/reviewer model pairs and scores verdict agreement, judge-rated review
-quality, cost and latency:
-
-```bash
-# Plan first — prints selected jobs, pairs, session count and skips; spends nothing:
-python3 factory/bin/benchmark --dry-run --pairs kimchi-dev/glm-5.3,kimchi-dev/glm-5.3-flash
-
-# Replay the 3 most recent terminal jobs (default), review mode, with judge scoring:
-python3 factory/bin/benchmark --pairs kimchi-dev/glm-5.3,kimchi-dev/glm-5.3-flash --judge
-
-# Opt-in builder replay on isolated scratch worktrees, capped at 2 builds:
-python3 factory/bin/benchmark --mode builder --max-builds 2 \
-  --pairs kimchi-dev/glm-5.3,kimchi-dev/glm-5.3-flash
-```
-
-Review replay is blind: each replayed reviewer sees only the job's spec
-acceptance criteria, the committed diff and the gate output, framed as quoted
-data — never the original reviews, `build.md` or `scores.json` — and runs
-with the same launch shape as `factory/bin/spawn`. Unreplayable jobs (no
-local diff, missing spec) are skipped with recorded reasons. Per-run metrics
-record verdict and per-criterion agreement against the job's recorded
-outcome, tokens and cost (the same price math `factory/bin/job` uses), and
-latency from transcript timestamps. With `--judge`, each replayed review is
-graded by the LLM-as-judge rubric `factory/rubrics/review-quality.json`
-(override with `--rubric`, judge model with `--judge-model`).
-
-Results go to the gitignored `factory/benchmark/report.json` and
-`summary.md`; everything transcript-derived in them is redacted and
-length-bounded.
-
-**Safety: the benchmark never writes `factory/models.json`.** It reads job
-state read-only, writes nothing under `factory/jobs/` (replay transcripts
-live only under the gitignored output dir, so job cost accounting and
-`job score` digests stay untouched), and the job's own branches, worktrees
-and PRs are never touched. A human applies the winning pair by editing
-`factory/models.json`. Real model runs happen only when an operator invokes
-the command — nothing in the pipeline or CI triggers it, and the tests mock
-every Kimchi session.
-
 ## Quick Start
 
 ```bash
@@ -599,13 +616,11 @@ Analytics reports:
 - Merged/rejected outcomes over terminal jobs, with weekly trends attributed to valid terminal `ended` weeks. Terminal legacy jobs without `ended` remain in all-time outcomes but are excluded from completion buckets.
 - API-equivalent cumulative USD by recorded intake complexity (`low`, `medium`, `high`, or `unknown`), including valid zero and active-job costs. Weekly cost trends describe the cumulative cost of jobs **started** in that cohort at generation time, not spend incurred during that week. Active and waiting costs are partial. Unknown cost is excluded rather than converted to zero.
 - Observed human intervention from the union of current `needs-human`, a first-line `ESCALATE` decision, and retained feedback files. `needs-info` and `APPROVE` alone do not count. Rates are observed through snapshot generation over readable retained jobs, not predictions of eventual intervention.
-- The current/final recorded nonnegative integer round, including zero and an explicit unknown bucket. This is not a count of completed reviews or rounds to success. Every rounds record also carries `mean_round` — Σ(round × count) ÷ eligible jobs over the valid-round distribution — and it is recomputed from raw distributions when combining, never averaged across repositories.
-- Unit economics per merged PR, all-time and by started-week cohort. Cost per merged PR and PRs per $1K USD divide whole-pipeline valid cost — every retained job with valid `cost_usd`, including rejected and partial active/waiting costs — by merged jobs; both are null (never 0 or Infinity) when there are no merged jobs, no cost-eligible jobs, or a non-positive total. Agent-hours are wall-clock from valid `started` to `ended` on merged jobs, including waiting time, not summed session time; agent-hours per merged PR is null when no merged job has both timestamps. All-time counts include merged legacy jobs without timestamps; weekly cohorts do not.
-- Per-rubric scorer pass rates from readable per-job `scores.json`, reported only when at least one source has scored jobs and otherwise omitted. A job counts toward a rubric only when that entry is an object with a boolean `passed`; jobs without a usable `scores.json` (missing, malformed, or no valid entries) are excluded from scoring with a capped `unscored_jobs` warning and counted in `coverage.scoring`. Score magnitude trends are out of scope — only boolean pass rates are reported.
+- The current/final recorded nonnegative integer round, including zero and an explicit unknown bucket. This is not a count of completed reviews or rounds to success.
 
 The current-week summary uses the latest loaded snapshot's ISO week and shows zero counts or null undefined rates honestly. Missing/invalid fields exclude only dependent calculations; there are no synthetic historical buckets or timestamp backfills. Coverage tables and bounded warnings show malformed jobs and per-metric exclusions.
 
-**Export JSON** and **Export CSV** download the exact combined analytics currently displayed, including source timestamps, raw values, unknown groups, and coverage warnings. Neither export writes to a server or GitHub. CSV is stable long form with the header `source,section,period,group,metric,value`; undefined values are empty cells and commas, quotes, and CR/LF are quoted. It includes `unit_economics_all_time`/`unit_economics_by_week` and `scoring_all_time`/`scoring_by_week` sections (rubric names appear in the `group` column as `rubric:<name>`, the way rounds use `round:<n>`) plus `mean_round` rows within the rounds sections. Temporary browser object URLs are revoked after download.
+**Export JSON** and **Export CSV** download the exact combined analytics currently displayed, including source timestamps, raw values, unknown groups, and coverage warnings. Neither export writes to a server or GitHub. CSV is stable long form with the header `source,section,period,group,metric,value`; undefined values are empty cells and commas, quotes, and CR/LF are quoted. Temporary browser object URLs are revoked after download.
 
 Retained snapshots cannot reconstruct deleted/duplicated issue history, stage-transition timing, time per stage, or actual per-model usage/pricing. Aggregate `tokens_total` is not a model breakdown. Costs are not cloud or infrastructure spend.
 
@@ -724,7 +739,10 @@ To use this factory in another repo:
 
 4. **Edit `factory/checks.sh`** with your repo's test commands, and
    `factory/release-checks.sh` with slow E2E/agentic checks (run by the gate
-   for UI jobs only, after the fast tier passes)
+   for UI jobs only, after the fast tier passes). Optionally add
+   `factory/checks-fast.sh` and `factory/checks-slow.sh` to split the gate
+   into a fast phase that runs first and a slow phase that only runs when fast
+   passes (see [Fast/slow check phases](#fastslow-check-phases)).
 
 5. **Configure Actions** with read/write workflow permissions and allow Actions
    to create pull requests, as detailed in **Automatic rollback for factory merges**
@@ -806,6 +824,8 @@ factory/
   rollback.json              # Inclusive post-merge monitoring window
   models.json                # Pipeline auto default and per-agent overrides
   checks.sh                  # Your test/lint/build commands
+  checks-fast.sh             # Optional fast gate phase (lint, unit), run first
+  checks-slow.sh             # Optional slow gate phase, run only when fast passes
   release-checks.sh          # Slow E2E/agentic checks for UI jobs (after checks.sh passes)
   brain.md                   # Operator-curated agent memory injected into prompts
   workspace.json             # Resources, registry egress, and secret reference

@@ -6,11 +6,20 @@ Usage:
   gate <job-id> --merge    same, as round-N/merge-checks.md (job merge runs it)
 
 The gate runs the main checkout's factory/checks.sh, so a branch can't change
-the checks it is judged by. After that fast tier passes it also runs the main
-checkout's factory/release-checks.sh — the slow E2E/agentic tier, through the
-same execution path — but only for jobs whose recorded intake surfaces
-include "ui"; non-UI jobs, a missing or comment-only script and a failed fast
-tier each get an explicit skip line in the report instead of silence. The
+the checks it is judged by. A repo can opt into two phases instead by adding
+sibling files next to checks.sh in the main checkout: checks-fast.sh (cheap
+checks, run first) and checks-slow.sh (expensive checks, run only when fast
+is absent or passed). With neither phase file present the gate runs checks.sh
+once, exactly as before. A failing fast phase skips slow; a missing phase is
+`not configured`, never a failure. All phase output lands in one combined,
+incrementally flushed checks.log / merge-checks.log.
+
+After the fast tier passes the gate also runs the main checkout's
+factory/release-checks.sh — the slow E2E/agentic tier, through the same
+execution path — but only for jobs whose recorded intake surfaces include
+"ui"; non-UI jobs, a missing or comment-only script and a failed fast tier
+each get an explicit skip line in the report instead of silence. It runs after
+the phases, so a failing slow phase never starts the expensive E2E tier. The
 release log plus any screenshots or videos the script writes into the round's
 RELEASE_EVIDENCE_DIR are kept under round-N/release/ and summarized in the
 report's "## Release checks" section; a non-zero release exit fails the gate
@@ -87,19 +96,29 @@ def remote_configured():
     return all(os.environ.get(name) for name in ("KIMCHI_API_KEY", "KIMCHI_ORG_ID"))
 
 
-def run_checks(worktree, log_path, job_id="unknown", script=None, environ=None):
-    """Run a checks script remotely when configured, else locally; return code, output, seconds."""
+def run_checks(worktree, log_path, job_id="unknown", script=None, environ=None, append=False):
+    """Run a checks script remotely when configured, else locally; return code, output, seconds.
+
+    `script` defaults to the main checkout's checks.sh. With append the output
+    continues an existing log instead of replacing it, so the fast and slow
+    phases share one combined, incrementally flushed log.
+    """
     script = CHECKS if script is None else script
     start = time.monotonic()
+    mode = "a" if append else "w"
     if not remote_configured():
-        with log_path.open("w") as log:
+        with log_path.open(mode) as log:
             res = subprocess.run(["bash", str(script)], cwd=worktree, env=environ,
                                  capture_output=True, text=True)
             output = res.stdout + res.stderr
             log.write(output)
         return res.returncode, output, int(time.monotonic() - start)
     streamed = []
-    with log_path.open("w") as log:
+    with log_path.open(mode) as log:
+        # Remember where this run starts so a diverged remote stream can be
+        # replaced without losing the earlier phases in an appended log.
+        start_offset = log.tell()
+
         def write(output):
             streamed.append(output)
             log.write(output)
@@ -115,11 +134,95 @@ def run_checks(worktree, log_path, job_id="unknown", script=None, environ=None):
         if output.startswith(previous):
             write(output[len(previous):])
         elif output != previous:
-            log.seek(0)
+            log.seek(start_offset)
             log.truncate()
             streamed.clear()
             write(output)
     return code, output, int(time.monotonic() - start)
+
+
+def append_log(log_path, text):
+    """One marker or skip line in the combined log, flushed immediately."""
+    with log_path.open("a") as log:
+        log.write(text)
+
+
+def phase_scripts():
+    """The optional phase scripts, resolved in the main checkout, never the worktree."""
+    return FACTORY / "checks-fast.sh", FACTORY / "checks-slow.sh"
+
+
+def phases_configured():
+    """True when the repo opted into the fast/slow phases."""
+    fast, slow = phase_scripts()
+    return fast.exists() or slow.exists()
+
+
+def run_phases(worktree, log_path, job_id):
+    """Run fast first; slow only when fast is absent or exited 0.
+
+    Returns (overall exit code, outcomes), where each outcome names its phase
+    and reports passed, failed, skipped or not_configured. A failing fast
+    phase never runs slow; a missing phase is not a failure.
+    """
+    fast, slow = phase_scripts()
+    outcomes = []
+
+    def run(label, script):
+        append_log(log_path, f"--- {label} checks ({script.name}) ---\n")
+        code, _, seconds = run_checks(worktree, log_path, job_id, script=script, append=True)
+        outcomes.append({"phase": label, "status": "passed" if code == 0 else "failed",
+                         "code": code, "seconds": seconds})
+        return code
+
+    if fast.exists():
+        code = run("fast", fast)
+        if code != 0:
+            append_log(log_path, "Slow checks: skipped (fast checks failed)\n")
+            outcomes.append({"phase": "slow", "status": "skipped"})
+            return code, outcomes
+    else:
+        outcomes.append({"phase": "fast", "status": "not_configured"})
+    if slow.exists():
+        return run("slow", slow), outcomes
+    outcomes.append({"phase": "slow", "status": "not_configured"})
+    return 0, outcomes
+
+
+def phase_summary(outcomes):
+    """checks.md summary lines, one per phase, with exact stable prefixes."""
+    lines = []
+    for o in outcomes:
+        label = o["phase"].capitalize()
+        if o["status"] == "passed":
+            lines.append(f"{label} checks: passed in {o['seconds']}s")
+        elif o["status"] == "failed":
+            lines.append(f"{label} checks: failed with exit {o['code']}")
+        elif o["status"] == "skipped":
+            lines.append(f"{label} checks: skipped (fast checks failed)")
+        else:
+            lines.append(f"{label} checks: not configured")
+    return lines
+
+
+def phase_words(outcomes):
+    """Compact phase outcomes for the final stdout line."""
+    words = []
+    for o in outcomes:
+        if o["status"] == "passed":
+            words.append(f"{o['phase']} checks exit 0 in {o['seconds']}s")
+        elif o["status"] == "failed":
+            words.append(f"{o['phase']} checks exit {o['code']}")
+        elif o["status"] == "skipped":
+            words.append("slow checks skipped (fast checks failed)")
+        else:
+            words.append(f"{o['phase']} checks not configured")
+    return words
+
+
+def failed_phase(outcomes):
+    """The first failed phase outcome, or None."""
+    return next((o for o in outcomes if o["status"] == "failed"), None)
 
 
 def wants_release_checks(job):
@@ -138,10 +241,11 @@ def release_script_ready():
                for line in text.splitlines())
 
 
-def release_section(worktree, round_dir, job, job_id, fast_passed):
+def release_section(worktree, round_dir, job, job_id, checks_passed, skip_reason=None):
     """Build the report's release tier section; return (release exit code or None, text)."""
-    if not fast_passed:
-        return None, "## Release checks\nNot run: fast gate failed\n"
+    if not checks_passed:
+        return None, ("## Release checks\n"
+                      f"Not run: {skip_reason or 'fast gate failed'}\n")
     if not wants_release_checks(job):
         return None, "## Release checks\nSkipped: non-UI job\n"
     if not release_script_ready():
@@ -175,15 +279,31 @@ def gate(job_id, merge):
     protected = protected_changes(worktree)
     brain = brain_changes(worktree)
     name = "merge-checks" if merge else "checks"
-    code, log, seconds = run_checks(worktree, round_dir / f"{name}.log", job_id)
+    log_path = round_dir / f"{name}.log"
+    if phases_configured():
+        code, outcomes = run_phases(worktree, log_path, job_id)
+        summary = phase_summary(outcomes)
+        words = phase_words(outcomes)
+        section = f"## Checks log\nExit {code}. Last {TAIL} lines of {name}.log:"
+    else:
+        code, log, seconds = run_checks(worktree, log_path, job_id)
+        outcomes = [{"phase": "checks", "status": "passed" if code == 0 else "failed",
+                     "code": code, "seconds": seconds}]
+        summary = [f"checks.sh {'passed' if code == 0 else f'failed with exit {code}'} in {seconds}s"]
+        words = [f"checks.sh exit {code} in {seconds}s"]
+        section = f"## checks.sh\nExit {code} in {seconds}s. Last {TAIL} lines of {name}.log:"
     fast_passed = code == 0 and not protected and not brain
-    release_code, release = release_section(worktree, round_dir, job, job_id, fast_passed)
+    skip_reason = None
+    if not fast_passed:
+        failed = failed_phase(outcomes)
+        if failed and failed["phase"] == "slow":
+            skip_reason = "slow gate phase failed"
+    release_code, release = release_section(worktree, round_dir, job, job_id, fast_passed, skip_reason)
     verdict = "PASS" if fast_passed and release_code in (None, 0) else "FAIL"
-    tail = "\n".join(log.rstrip().splitlines()[-TAIL:])
+    tail = "\n".join(log_path.read_text(errors="replace").rstrip().splitlines()[-TAIL:])
     execution = ("Kimchi Remote Workspace" if remote_configured()
                  else "local worktree (remote credentials not configured)")
-    summary = [
-        f"checks.sh {'passed' if code == 0 else f'failed with exit {code}'} in {seconds}s",
+    summary += [
         f"Protected paths: {'changed: ' + ', '.join(protected) if protected else 'none changed'}",
         f"Brain: {'changed: ' + ', '.join(brain) if brain else 'not changed'}",
         f"Commit {commit[:7]}" + (", synced with the latest main before merging" if merge else ""),
@@ -196,10 +316,10 @@ def gate(job_id, merge):
         "## Summary\n" + "\n".join(f"- {s}" for s in summary) + "\n\n"
         "## Protected paths\n"
         + ("\n".join(f"- {p}" for p in protected) if protected else "None changed.")
-        + f"\n\n## checks.sh\nExit {code} in {seconds}s. Last {TAIL} lines of {name}.log:\n\n```\n{tail}\n```\n"
+        + f"\n\n{section}\n\n```\n{tail}\n```\n"
         + "\n" + release
     )
-    print(f"GATE: {verdict} ({job_id} round {job['round']}, checks.sh exit {code} in {seconds}s"
+    print(f"GATE: {verdict} ({job_id} round {job['round']}, {', '.join(words)}"
           + (f", release exit {release_code}" if release_code is not None else "")
           + (f", protected paths changed: {', '.join(protected)}" if protected else "")
           + (f", brain changed: {', '.join(brain)}" if brain else "") + ")")

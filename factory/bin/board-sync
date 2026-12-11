@@ -32,6 +32,19 @@ def run_gh(args):
         return None
     return result.stdout.strip()
 
+def readiness_verdict(job):
+    """The job's saved readiness verdict, or unknown when it was never saved.
+
+    Read-only: the aggregation lives in `factory/bin/job readiness`; this only
+    surfaces the verdict `job sync` saved, and never calls GitHub for it.
+    """
+    readiness = job.get("readiness")
+    if isinstance(readiness, dict):
+        verdict = readiness.get("verdict")
+        if isinstance(verdict, str) and verdict.strip():
+            return verdict.strip()
+    return "unknown"
+
 def get_project_items():
     """Get project items keyed by issue number and pull-request number."""
     query = '''
@@ -198,13 +211,13 @@ def sync_job(job_id):
             pr_item = add_project_item(f"{repo_url()}/pull/{pr_number}")
         if pr_item:
             update_status(pr_item, status_id)
-            print(f"PR #{pr_number} → {stage}")
+            print(f"PR #{pr_number} → {stage} (readiness: {readiness_verdict(job)})")
 
     # Close rejected issues so Done status is accurate
     if stage == "rejected":
         close_rejected_issue(issue)
 
-    print(f"#{issue} → {stage}")
+    print(f"#{issue} → {stage} (readiness: {readiness_verdict(job)})")
     return True
 
 def sync_all():
@@ -249,13 +262,13 @@ def sync_all():
                 pr_item = add_project_item(f"{repo_url()}/pull/{pr_number}")
             if pr_item:
                 update_status(pr_item, status_id)
-                print(f"PR #{pr_number} → {stage}")
+                print(f"PR #{pr_number} → {stage} (readiness: {readiness_verdict(job)})")
 
         # Close rejected issues so Done status is accurate
         if stage == "rejected":
             close_rejected_issue(issue)
 
-        print(f"#{issue} → {stage}")
+        print(f"#{issue} → {stage} (readiness: {readiness_verdict(job)})")
 
     queued = run_gh(["issue", "list", "--label", "factory", "--state", "open",
                      "--json", "number", "--jq", ".[].number"])

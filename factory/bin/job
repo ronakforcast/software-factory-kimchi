@@ -13,6 +13,8 @@ Usage:
   job advance <job> <stage>      move a job to <stage>, or refuse
   job verify <job> <stage> [--target <name>]
                                  verify current review/approval artifacts (read-only)
+  job readiness <job> [--json]   one PR readiness verdict over gate, reviews,
+                                 protected paths, PR and CI lanes (read-only)
   job retry <job> <stage> [--target <name>] [--artifact] <error>
                                  retry an execution/artifact failure, waiting before RETRY
   job merge <job>                APPROVE → sync with the base branch, gate, merge the PR
@@ -21,7 +23,7 @@ Usage:
   job agents <job> <json>        record the routed agent set (called by factory/bin/route;
                                  gate-stage reroutes also carry the routing audit)
   job execution <job> <json>     record the execution decision (called by factory/bin/route)
-  job sync <job>                 refresh progress, reviews, gate and cost; publish the board
+  job sync <job>                 refresh progress, reviews, gate, readiness and cost; publish the board
   job watch <job>                sync immediately and every 30 seconds while the job is active
   job teleport <job> poll        offer/monitor teleport once; synchronize a finished session
   job score [<job>...]           score finished jobs' transcripts with the LLM judge;
@@ -353,6 +355,203 @@ def cmd_verify_args(args):
                 "usage: job verify <job> review [--target <name>] | job verify <job> approve")
         target = rest[1]
     cmd_verify(job, stage, target)
+
+
+# ---- Readiness: one verdict over five lanes ---------------------------------
+
+READINESS_LANES = ("gate", "reviews", "protected_paths", "pr", "ci")
+CI_PASS_CONCLUSIONS = {"SUCCESS", "NEUTRAL", "SKIPPED"}
+CI_FAIL_CONCLUSIONS = {"FAILURE", "CANCELLED", "TIMED_OUT",
+                       "ACTION_REQUIRED", "STARTUP_FAILURE"}
+CI_FAIL_CONTEXTS = {"FAILURE", "ERROR"}
+
+
+def lane(status, detail=""):
+    return {"status": status, "detail": detail}
+
+
+def readiness_gate(job):
+    """The current round's gate verdict; a gate that never ran is not_run."""
+    if not job["round"]:
+        return lane("not_run", "no gate has run yet")
+    path = round_dir(job) / "checks.md"
+    if not path.exists():
+        return lane("not_run", f"round-{job['round']}/checks.md is missing")
+    line = first_line(path) or ""
+    if line == "GATE: PASS":
+        return lane("passed", f"GATE: PASS in round-{job['round']}")
+    if line == "GATE: FAIL":
+        return lane("failed", f"GATE: FAIL in round-{job['round']}")
+    return lane("failed", f"unexpected gate header {bounded(line)!r}")
+
+
+def readiness_reviews(job):
+    """Per-reviewer verdicts; with no routed reviewers the lane stays not_run."""
+    routed = list((job.get("agents") or {}).get("reviewers") or {})
+    entries = {}
+    for name in routed:
+        line = first_line(round_dir(job) / f"review-{name}.md")
+        if line is None:
+            entries[name] = lane("not_run", "no review yet")
+        elif line == "VERDICT: PASS":
+            entries[name] = lane("passed", "VERDICT: PASS")
+        elif line == "VERDICT: CHANGES":
+            entries[name] = lane("failed", "VERDICT: CHANGES")
+        else:
+            entries[name] = lane("failed", f"unexpected verdict {bounded(line)!r}")
+    failed = [n for n, e in entries.items() if e["status"] == "failed"]
+    waiting = [n for n, e in entries.items() if e["status"] == "not_run"]
+    if failed:
+        result = lane("failed", f"changes or invalid verdicts from {', '.join(failed)}")
+    elif not routed or waiting:
+        result = lane("not_run", "no reviewers routed" if not routed
+                      else f"pending reviews from {', '.join(waiting)}")
+    else:
+        result = lane("passed", f"{len(routed)} reviews passed")
+    return {"status": result["status"], "detail": result["detail"], "reviewers": entries}
+
+
+def readiness_protected(job):
+    """The gate's recorded protected-path result; the gate stays its only source."""
+    if not job["round"]:
+        return lane("not_run", "no gate has run yet")
+    path = round_dir(job) / "checks.md"
+    if not path.exists():
+        return lane("not_run", f"round-{job['round']}/checks.md is missing")
+    body = (section(path, "Protected paths") or "").strip()
+    if not body:
+        return lane("not_run", "no protected-path result recorded")
+    if body == "None changed.":
+        return lane("passed", "None changed.")
+    paths = [l[1:].strip() for l in body.splitlines() if l.strip().startswith("- ")]
+    if paths:
+        return lane("failed", f"changed: {', '.join(paths)}")
+    return lane("failed", f"unrecognized protected-path section {bounded(body)!r}")
+
+
+def classify_ci_check(entry):
+    """(status, name) for one statusCheckRollup entry, classified by its shape.
+
+    Check runs carry status/conclusion; status contexts carry state. Anything
+    unfinished, pending or unrecognized is not_run, never passed.
+    """
+    if not isinstance(entry, dict):
+        return "not_run", "unrecognized check"
+    raw = entry.get("name") or entry.get("context")
+    name = raw if isinstance(raw, str) and raw.strip() else "check"
+    if "state" in entry and "status" not in entry:
+        state = entry.get("state")
+        if state == "SUCCESS":
+            return "passed", name
+        if state in CI_FAIL_CONTEXTS:
+            return "failed", name
+        return "not_run", name
+    if "status" in entry:
+        if entry.get("status") != "COMPLETED":
+            return "not_run", name
+        conclusion = entry.get("conclusion")
+        if conclusion in CI_PASS_CONCLUSIONS:
+            return "passed", name
+        if conclusion in CI_FAIL_CONCLUSIONS:
+            return "failed", name
+        return "not_run", name
+    return "not_run", name
+
+
+def readiness_ci(rollup):
+    if not isinstance(rollup, list) or not rollup:
+        return lane("not_run", "no CI checks reported")
+    classified = [classify_ci_check(entry) for entry in rollup]
+    failed = [name for status, name in classified if status == "failed"]
+    pending = [name for status, name in classified if status == "not_run"]
+    if failed:
+        result = lane("failed", f"{len(classified)} checks: failing {', '.join(failed)}")
+    elif pending:
+        result = lane("not_run", f"{len(classified)} checks: pending {', '.join(pending)}")
+    else:
+        result = lane("passed", f"{len(classified)} checks passed")
+    return lane(result["status"], bounded(result["detail"]))
+
+
+def readiness_pr_and_ci(job):
+    """(pr lane, ci lane) from one read of the PR's state and check rollup."""
+    pr = job.get("pr")
+    if not pr:
+        return lane("not_run", "no pull request yet"), lane("not_run", "no CI checks reported yet")
+    data = gh_json("pr", "view", str(pr), "--json", "state,statusCheckRollup")
+    state = data.get("state") if isinstance(data, dict) else None
+    rollup = data.get("statusCheckRollup") if isinstance(data, dict) else None
+    if state == "OPEN":
+        pr_lane = lane("passed", f"PR #{pr} is OPEN")
+    elif state == "MERGED":
+        pr_lane = lane("passed", f"PR #{pr} is MERGED")
+    elif state == "CLOSED":
+        pr_lane = lane("failed", f"PR #{pr} is CLOSED")
+    else:
+        pr_lane = lane("failed", f"PR #{pr} has unrecognized state {state!r}")
+    return pr_lane, readiness_ci(rollup)
+
+
+def readiness_error_lane(error):
+    return lane("not_run", f"error: {bounded(str(error), 200)}")
+
+
+def readiness(job, fail_closed=False):
+    """Build the read-only READY/NOT-READY document shared by the CLI and sync.
+
+    With fail_closed, an operational error (gh, filesystem) becomes a not_run
+    lane whose detail starts with `error:` and a NOT-READY verdict, so saved-
+    state refreshes never fail the surrounding command. Without it, Execution
+    and read errors propagate so the CLI can exit 2.
+    """
+    try:
+        pr_lane, ci_lane = readiness_pr_and_ci(job)
+    except ExecutionError as e:
+        if not fail_closed:
+            raise
+        pr_lane = ci_lane = readiness_error_lane(e)
+    except (OSError, ValueError, TypeError, KeyError) as e:
+        if not fail_closed:
+            raise ExecutionError(f"readiness could not read PR state: {e}") from e
+        pr_lane = ci_lane = readiness_error_lane(e)
+    lanes = {}
+    for name, build in (("gate", readiness_gate), ("reviews", readiness_reviews),
+                        ("protected_paths", readiness_protected)):
+        try:
+            lanes[name] = build(job)
+        except (OSError, ValueError, TypeError, KeyError) as e:
+            if not fail_closed:
+                raise ExecutionError(f"readiness could not read {name} state: {e}") from e
+            lanes[name] = readiness_error_lane(e)
+    lanes["pr"], lanes["ci"] = dict(pr_lane), dict(ci_lane)
+    verdict = "READY" if all(lanes[name]["status"] == "passed" for name in READINESS_LANES) \
+        else "NOT-READY"
+    return {"job": job["id"], "round": job["round"], "verdict": verdict, "lanes": lanes}
+
+
+def attach_readiness(job):
+    """Refresh job['readiness'] with the fail-closed document before a save.
+
+    Only saved-state writers call this; display paths read the saved verdict.
+    """
+    job["readiness"] = readiness(job, fail_closed=True)
+    return job
+
+
+def cmd_readiness(args):
+    require(len(args) >= 1, "usage: job readiness <job> [--json]")
+    require(all(a == "--json" for a in args[1:]), "usage: job readiness <job> [--json]")
+    document = readiness(resolve(args[0]))
+    if "--json" in args[1:]:
+        print(json.dumps(document, indent=2))
+    else:
+        print(f"READINESS: {document['verdict']}")
+        for name in READINESS_LANES:
+            result = document["lanes"][name]
+            print(f"{name}: {result['status']} — {result['detail']}")
+            for reviewer, entry in result.get("reviewers", {}).items():
+                print(f"  {reviewer}: {entry['status']} — {entry['detail']}")
+    sys.exit(0 if document["verdict"] == "READY" else 1)
 
 
 def build_mode(job):
@@ -2426,11 +2625,15 @@ def main(argv):
                     raise Refused(per_job_overrun(job))
                 require_per_job_continuation(job)
             job = advance(job, args[1])
-            save(sync(job))
+            job = sync(job)
+            attach_readiness(job)
+            save(job)
             publish_board(job)
             print(f"{job['id']}: {job['stage']} (round {job['round']})")
         elif cmd == "verify" and args:
             cmd_verify_args(args)
+        elif cmd == "readiness" and args:
+            cmd_readiness(args)
         elif cmd == "retry" and args:
             cmd_retry_args(args)
         elif cmd == "merge" and len(args) == 1:
@@ -2456,6 +2659,7 @@ def main(argv):
             sync_teleport(job)
             publish_cost(job)
             publish_progress(job)
+            attach_readiness(job)
             save(job)
             publish_board(job)
             reviews = " ".join(f"{k}:{v}" for k, v in job["reviews"].items())

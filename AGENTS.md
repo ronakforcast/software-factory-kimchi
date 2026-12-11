@@ -43,35 +43,6 @@ The evals are intentionally not part of `factory/checks.sh`: `checks.sh` and
 is a human-approved follow-up. See `evals/README.md` for the case inventory
 and the failure taxonomy.
 
-### Product (`python3 -m product`)
-
-`product/` is the localhost control plane (`server.py`, `db.py`, `api.py`,
-`static/`) plus native run execution:
-
-- `product/kimchi.py` invokes headless Kimchi exactly as contracted
-  (`kimchi -p <task> --model <model> --session-dir <dir> --append-system-prompt
-  <repo>/.kimchi/agents/<agent>.md --approve`, cwd at the run worktree,
-  `KIMCHI_PERMISSIONS=auto`), resolves models via `factory/bin/route model
-  <agent>`, and extracts cost/tokens from session JSONL with the same usage
-  fields as `factory/bin/job`.
-- `product/engine.py` picks up queued runs with a daemon watcher thread and
-  executes each in its own daemon worker: stages run in order (agent,
-  deterministic, human) with an event per transition, artifacts persisted per
-  stage, approvals blocking via `db.decide_approval`, subprocesses terminated
-  on `db.cancel_run`, and `cost_usd`/`tokens_total` recorded on the run row.
-  The server starts the engine on launch (`ProductServer.start_engine`) and
-  stops it on close.
-- Run runtime data lives in gitignored `product/.runs/<run-id>/` with
-  `sessions/`, `artifacts/`, and a git worktree in `worktree/` on branch
-  `kimchi-factory/<run-id>` created from the project's `repo_path`;
-  `product/factory.db` is the gitignored SQLite database.
-- Offline tests (mocked subprocesses, temp git repos, sample JSONL fixtures;
-  no network, no real `kimchi` binary):
-
-```bash
-python3 -m unittest discover -s product/tests -v
-```
-
 ## Software Factory
 
 `/factory run` builds every open GitHub issue labeled `factory` through
@@ -141,6 +112,46 @@ under `round-N/release/` and summarized in the `## Release checks` section of
 failed fast check. PR evidence still flows through the build's
 `## Screenshots` section via `factory/bin/pr-body` (committed or absolute-URL
 images); the PR-body generator itself is unchanged.
+
+### Fast/slow check phases
+
+A repo can split the fast tier into two phases by adding two sibling files in
+the **main checkout** (never on the branch): `factory/checks-fast.sh` (cheap
+checks, run first) and `factory/checks-slow.sh` (expensive checks, run only
+when fast is absent or exited 0). With neither file present the gate runs
+`factory/checks.sh` once, exactly as before. A missing phase is
+`not configured`, never a failure; a failing fast phase skips slow and never
+executes it. Both phases share one combined, incrementally flushed
+`round-N/checks.log` (phase markers, both outputs, the skip message), so live
+progress keeps working. `checks.md` keeps its `GATE:`/`COMMIT:`/`## Summary`/
+`## Protected paths` structure and gains stable summary lines: `Fast checks:
+passed in …`, `Fast checks: failed with exit …`, `Fast checks: not
+configured`, `Slow checks: passed in …`, `Slow checks: failed with exit …`,
+`Slow checks: skipped (fast checks failed)`, `Slow checks: not configured`,
+plus the legacy `checks.sh …` line when no phase file exists. `GATE: PASS`
+still requires every configured phase to exit 0 and no protected-path changes;
+gate exit codes stay 0 (PASS), 1 (FAIL), 2 (execution error), and `--merge`
+keeps its `merge-checks.md`/`merge-checks.log` names and semantics. The
+release tier runs after the phases, so a failing slow phase never starts it.
+
+### PR readiness verdict
+
+`factory/bin/job readiness <job> [--json]` is read-only: it aggregates five
+lanes — `gate` (current `round-N/checks.md` GATE header), `reviews` (one entry
+per routed reviewer under `lanes.reviews.reviewers`), `protected_paths` (the
+gate's recorded `## Protected paths` section), `pr` (OPEN/MERGED pass, CLOSED
+fails) and `ci` (from the same `gh pr view --json state,statusCheckRollup`;
+empty, pending or unrecognized checks are `not_run`, never passed) — each
+reporting exactly `passed`, `failed` or `not_run`. The overall verdict is
+`READY` only when every lane is `passed`; otherwise `NOT-READY`. Human output
+starts with `READINESS: READY`/`READINESS: NOT-READY`, then one
+`<lane>: <status> — <detail>` line per lane; `--json` prints `{"job",
+"round", "verdict", "lanes"}`. Exit codes: 0 `READY`, 1 `NOT-READY`,
+2 operational error. The command never writes `job.json` or calls GitHub
+publishing paths; `job sync` and the `job advance` save path persist the same
+fail-closed document as `job["readiness"]` for the dashboard badge and
+board-sync output, and the approver may read it as optional context without
+changing its APPROVE conditions.
 
 ### MCP tool integration
 
@@ -294,30 +305,17 @@ it. Regenerate every registered checkout separately. Checkout registrations use
 healthy jobs. Multi-source rates and means are recomputed after summing raw
 counts and totals, not averaged across repositories.
 
-Outcome trends use valid terminal `ended` ISO weeks; cost, intervention, round,
-unit-economics, and scoring trends use valid `started` cohorts. Cost is
-API-equivalent cumulative USD, partial for active/waiting jobs, not spend within
-a week or infrastructure spend. Intervention is observed evidence through
-generation, not eventual lifetime probability. Rounds are current/final recorded
-values, not completed reviews. Missing fields have independent exclusions,
-undefined rates/means are null, and no historical buckets or stage/model history
-are invented.
-
-Unit economics divide whole-pipeline cost (including rejected and partial
-active/waiting jobs) by merged jobs — cost per merged PR, PRs per $1K, and
-wall-clock agent-hours per merged PR (`started`→`ended`, waiting time included,
-not summed session time) — all-time and by started-week cohort; all-time counts
-include merged legacy jobs without timestamps, cohorts do not. Scorer pass rates
-come from readable per-job `scores.json` and cover only jobs carrying that
-rubric's score; unscored jobs are excluded with a capped `unscored_jobs` warning
-and `coverage.scoring`. Rounds records carry `mean_round`, recomputed from raw
-distributions when combining, never averaged across repositories.
+Outcome trends use valid terminal `ended` ISO weeks; cost, intervention, and
+round trends use valid `started` cohorts. Cost is API-equivalent cumulative USD,
+partial for active/waiting jobs, not spend within a week or infrastructure
+spend. Intervention is observed evidence through generation, not eventual
+lifetime probability. Rounds are current/final recorded values, not completed
+reviews. Missing fields have independent exclusions, undefined rates/means are
+null, and no historical buckets or stage/model history are invented.
 
 JSON and CSV controls export the exact loaded combined data locally. Stable CSV
 header: `source,section,period,group,metric,value`; undefined values are empty
-cells, with `unit_economics_all_time`/`unit_economics_by_week`,
-`scoring_all_time`/`scoring_by_week` (rubric names in the `group` column as
-`rubric:<name>`), and `mean_round` rows within the rounds sections. Test with:
+cells. Test with:
 
 ```bash
 python3 -m unittest factory.tests.test_metrics factory.tests.test_metrics_dashboard -v
@@ -351,9 +349,10 @@ spec-writer (auto) → spec.md
 builder (auto) → ordinary Agent, or high-complexity one-shot Ferment
                 commits, pushes, writes build.md, generates/refreshes a draft PR
         ▼            ▲
-gate (script) ─FAIL──┤  factory/checks.sh, then release-checks.sh (UI jobs only);
-        ▼ PASS       │  no reviewer runs on a failing build
-reviewers ─CHANGES───┘  code from risk, + ux & ui on UI changes, + security (config defaults)
+gate (script) ─FAIL──┤  factory/checks.sh (or fast then slow phases),
+        ▼ PASS       │  then release-checks.sh (UI jobs only);
+reviewers ─CHANGES───┘  no reviewer runs on a failing build
+                      code from risk, + ux & ui on UI changes, + security (config defaults)
         ▼ all PASS
 approver (auto) ── APPROVE  → sync with main, gate again, gh pr merge
                 └─ ESCALATE → PR ready for you, issue labeled factory:needs-human
@@ -498,6 +497,8 @@ factory/
   budget.json                 opt-in per-job, UTC daily and ISO-weekly cost limits
   models.json                 pipeline default (auto) and per-agent model overrides
   checks.sh                   your repo's checks (add your commands here)
+  checks-fast.sh              optional fast gate phase (lint, unit), run first
+  checks-slow.sh              optional slow gate phase, run only when fast passes
   release-checks.sh           slow E2E/agentic checks for UI jobs (after checks.sh passes)
   brain.md                    operator-curated agent memory injected into every launch
   workspace.json              isolated workspace resources, egress, and secret reference
@@ -523,13 +524,7 @@ factory/
   bin/gate                    reconstructs the job tree remotely → round-N/checks.md
   bin/route                   reviewers plus optional size/execution classification
   bin/reviewer_routing.py     glob rules, path selection and routing reasons (no state writes)
-  bin/benchmark               replay completed jobs with candidate model pairs
   bin/self-improve            aggregates failing scores into one improvement PR
-  rubrics/review-quality.json benchmark judge rubric (outside scorers/ on purpose)
-  tests/test_mcp.py           offline MCP usage and transcript tests
-  tests/test_workspace.py     offline workspace lifecycle and security tests
-  tests/test_brain.py         offline brain injection, write-gate, and freshness tests
-  tests/test_benchmark.py     offline benchmark replay tests (every session mocked)
   dashboard.html              the board
   repos.json                 optional read-only registry of local checkouts
 ```
@@ -607,42 +602,6 @@ reduce correlated errors between what a builder writes and what its review
 can catch; this is design intent, not an enforced guarantee — `auto`, the
 configured baselines and overrides keep their current meanings, and no
 routing rule checks that the chosen families actually differ.
-
-### Benchmark replay
-
-`factory/bin/benchmark` replays completed jobs with candidate
-builder/reviewer model pairs so a human can set `factory/models.json` from
-data instead of guesswork. Review replay (default) runs one blind reviewer
-session per (job, pair) over the job's spec acceptance criteria, committed
-diff and gate output — never the original reviews, `build.md` or
-`scores.json` — using the same launch shape as `factory/bin/spawn`.
-Builder replay (`--mode builder`) re-runs the builder on an isolated scratch
-worktree and grades `factory/checks.sh`; it is hard-capped by `--max-builds`.
-
-```bash
-# Plan first — prints selected jobs, pairs, session count and skips; spends nothing:
-python3 factory/bin/benchmark --dry-run --pairs kimchi-dev/glm-5.3,kimchi-dev/glm-5.3-flash
-
-# Replay the 3 most recent terminal jobs, review mode, with judge scoring:
-python3 factory/bin/benchmark --pairs kimchi-dev/glm-5.3,kimchi-dev/glm-5.3-flash --judge
-
-# Explicit jobs, a different recorded reviewer, and a longer per-session timeout:
-python3 factory/bin/benchmark --jobs 030-add-llm-as-a --reviewer security \
-  --timeout 3600 --pairs kimchi-dev/glm-5.3,kimchi-dev/glm-5.3-flash
-```
-
-Results land in the gitignored `factory/benchmark/` (`report.json` plus a
-human-readable `summary.md`): per-run verdict agreement, per-criterion
-agreement, tokens, cost (the same price math `factory/bin/job` uses) and
-latency, plus per-pair aggregates. Sessions run sequentially with a
-per-session timeout; unreplayable jobs are skipped with recorded reasons.
-Everything transcript-derived that reaches the report is redacted and
-length-bounded, and judge transcripts stay under the output directory.
-
-Safety: the harness reads job state read-only, writes nothing under
-`factory/jobs/`, and never writes `factory/models.json` — a human applies the
-winning pair by editing it. Real model runs happen only when an operator
-invokes the command; tests mock every Kimchi session.
 
 ### Teleporting long builds
 

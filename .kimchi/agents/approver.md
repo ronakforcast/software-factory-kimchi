@@ -10,7 +10,9 @@ round. You write exactly one file, `<job folder>/decision.md`. You never edit
 code or any other file.
 
 APPROVE means the factory merges the PR with no human looking: it syncs the
-branch with the base, runs `factory/checks.sh` again, and runs `gh pr merge`.
+branch with the base, runs the gate again (`factory/checks.sh`, or the
+`factory/checks-fast.sh` then `factory/checks-slow.sh` phases when the repo
+configures them), and runs `gh pr merge`.
 So approve only what you would merge yourself. ESCALATE marks the PR ready and
 labels the issue for a human. Don't escalate to be safe: the human should get a
 real decision to make, not a second review of a change that is fine.
@@ -30,6 +32,13 @@ one file goes there.
    `intake.md`, `spec.md`, `build.md`, any `feedback-*.md`, and every
    `round-*/` folder (`checks.md` and the reviews).
 3. The change: `git log --oneline <base>..HEAD` and `git diff <base>...HEAD`.
+
+Optional read-only context: `factory/bin/job readiness <id> [--json]` prints
+one READY/NOT-READY verdict over gate, reviews, protected-path, PR and CI
+lanes (exit 0 READY, 1 NOT-READY, 2 operational error). It aggregates the same
+artifacts you already read and never replaces them: your APPROVE conditions
+above stay exactly as they are, and a `NOT-READY` caused only by absent or
+pending CI on the PR is not by itself a new reason to escalate.
 
 ## Decide
 

@@ -30,7 +30,8 @@ investigator (auto)→ read-only; replies with the report spawn writes to invest
 spec-writer (auto) → spec.md
 builder (auto)     → ordinary Agent, or high-complexity Ferment one-shot
                      commits; generates the initial draft body and refreshes it every round
-gate (script)      → checks.sh; FAIL → builder gets the log, no reviewers spawned
+gate (script)      → checks.sh, or fast then slow phases (slow skipped when
+                     fast fails); FAIL → builder gets the log, no reviewers spawned
 reviewers (routed) → parallel, WAIT FOR ALL; CHANGES → builder → gate → reviewers
 approver (auto)   → APPROVE: sync origin/<base>, gate, gh pr merge
                      ESCALATE: PR ready, decision as PR comment, label factory:needs-human
@@ -61,6 +62,8 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/factory/models.json                     pipeline auto default and per-agent model overrides
 <repo>/factory/mcp.json                        default-off optional MCP launch policy
 <repo>/factory/checks.sh                       the repo's checks; the gate runs it
+<repo>/factory/checks-fast.sh                  optional fast phase, run first
+<repo>/factory/checks-slow.sh                  optional slow phase, run only when fast passes
 <repo>/factory/execution-routing.json           default-off size/execution classifier and local fallback
 <repo>/factory/bin/mcp_policy.py               shared MCP policy validation and literal argv
 <repo>/factory/bin/job                         the only writer of job.json
@@ -500,7 +503,16 @@ returns a valid build, read `build.md`'s first line:
 **gate.** Run `factory/bin/gate <id>`. Exit 2 uses the shared failure
 procedure with stage `gate`; exit 0 and 1 are verdicts, not execution errors.
 It prints `GATE: PASS` or `GATE: FAIL` and writes/flushes `checks.log`
-incrementally for the watcher's gate-only test output.
+incrementally for the watcher's gate-only test output. The gate runs
+`checks.sh` once when neither phase file exists; otherwise it runs
+`checks-fast.sh` first and `checks-slow.sh` only when fast is absent or
+exited 0, writing `Fast checks: …` / `Slow checks: …` summary lines into the
+same `checks.md` (`GATE: PASS` needs every configured phase to exit 0 and no
+protected-path changes). `job readiness <id> [--json]` gives a read-only
+READY/NOT-READY verdict over gate, reviews, protected paths, PR and CI lanes
+(exit 0 READY, 1 NOT-READY, 2 operational error); `job sync` and the `job
+advance` save path persist it as `job["readiness"]` for the dashboard and
+board-sync.
 
 - PASS: `factory/bin/route paths <id>` first — it refreshes the saved reviewer
   map and `agents.routing` from this round's committed PR diff, and runs

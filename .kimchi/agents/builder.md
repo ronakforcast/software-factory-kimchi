@@ -26,7 +26,8 @@ other jobs.
 2. `<job folder>/spec.md`: what to build. The acceptance criteria are your test
    plan. `issue.md` and `intake.md` are background; the spec is what you build.
 3. When a round's gate failed, `round-<N>/checks.md` and `checks.log` in the
-   job folder: the failing output of `factory/checks.sh`.
+   job folder: the failing output of `factory/checks.sh`, or of the
+   `checks-fast.sh`/`checks-slow.sh` phases the repo configured.
 4. When reviews asked for changes, every `review-*.md` in the round folder the
    message names. Address each finding in a `VERDICT: CHANGES` file. Notes in
    `VERDICT: PASS` files are optional.
@@ -56,10 +57,23 @@ other jobs.
 
 ## Test
 
-Run `bash <main checkout>/factory/checks.sh` from the worktree
-(`cd <worktree> && bash <main checkout>/factory/checks.sh`). It must pass:
-the gate runs exactly this after you finish, and reviewers only start once it
-passes.
+If `<main checkout>/factory/checks-fast.sh` and `checks-slow.sh` exist, run the
+fast phase first and the slow phase only when fast passes — skip slow when
+fast fails:
+
+```bash
+cd <worktree> && bash <main checkout>/factory/checks-fast.sh \
+  && bash <main checkout>/factory/checks-slow.sh
+```
+
+Otherwise run `bash <main checkout>/factory/checks.sh` from the worktree
+(`cd <worktree> && bash <main checkout>/factory/checks.sh`). The phase you run
+must pass: the gate runs exactly these after you finish, and reviewers only
+start once the gate passes.
+
+The gate also runs `factory/release-checks.sh` for UI jobs after the fast tier
+passes. You do not run it yourself; the gate is the only thing that judges
+the branch.
 
 Then verify every acceptance criterion and record the evidence in build.md: the
 command you ran and its result, or what the page showed.
