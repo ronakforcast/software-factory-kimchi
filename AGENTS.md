@@ -23,6 +23,16 @@ Run the execution-retry regression tests with:
 python3 -m unittest discover -s factory/tests -v
 ```
 
+### Kimchi model source module
+
+`integrations/superplane/kimchi-provider` is a standard-library-only Go
+module with offline `httptest` unit tests. Run them from the module
+directory (`factory/checks.sh` does not run them; CI does):
+
+```bash
+cd integrations/superplane/kimchi-provider && go test ./...
+```
+
 ### Agent behavior evals
 
 `evals/` tests agent behavior, not code: routing order and label consistency
@@ -489,6 +499,7 @@ before any state changes.
 .github/workflows/
   factory-main-checks.yml     read-only canonical checks for every main push
   factory-rollback.yml        least-privilege failed-run rollback orchestration
+  kimchi-provider.yml         offline Go tests for the Kimchi model source package
 factory/
   config.json                 concurrency, rounds, labels, routing, protected paths, prices
   mcp.json                    default-off optional MCP launch policy
@@ -532,6 +543,9 @@ factory/
   tests/test_benchmark.py     offline benchmark replay tests (every session mocked)
   dashboard.html              the board
   repos.json                 optional read-only registry of local checkouts
+integrations/superplane/
+  kimchi-provider/            stdlib-only Go module: a named Kimchi model source
+superplane/                   pinned SuperPlane + Kimchi localhost deployment
 ```
 
 ### Scoring and self-improvement
