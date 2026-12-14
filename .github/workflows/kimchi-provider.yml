@@ -1,0 +1,23 @@
+name: kimchi-provider
+
+# Offline unit tests for the Kimchi model source package
+# (integrations/superplane/kimchi-provider). No secrets and no network: the
+# tests use httptest servers only.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: integrations/superplane/kimchi-provider/go.mod
+      - name: Run provider tests
+        working-directory: integrations/superplane/kimchi-provider
+        run: go test ./...
