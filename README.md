@@ -795,6 +795,7 @@ checks that the selected families actually differ.
   evals.yml                  # Offline agent-behavior evals on push/PR
   factory-main-checks.yml    # Read-only canonical checks on each main push
   factory-rollback.yml       # Failure-driven, human-reviewed revert PRs
+  kimchi-provider.yml        # Offline Go tests for the Kimchi model source package
 evals/
   run.py                     # Single offline eval runner (routing + safety)
   routing/, safety/          # Eval suites (unittest, stdlib only)
@@ -822,6 +823,9 @@ factory/
   bin/workspace.py           # Remote API, transport, execution, and cleanup
   bin/rollback               # Validated, idempotent main-failure rollback helper
   bin/job, gate, route       # Pipeline scripts
+integrations/superplane/
+  kimchi-provider/           # Stdlib-only Go module: a named Kimchi model source
+superplane/                  # Pinned SuperPlane + Kimchi localhost deployment
 ```
 
 ## License
