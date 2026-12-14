@@ -1,0 +1,27 @@
+apiVersion: v2
+kind: Factory
+name: Kimchi Factory
+stages:
+  - id: backlog
+    name: Backlog
+    auto_advance: true
+    automations: []
+  - id: placeholder
+    name: Placeholder
+    auto_advance: true
+    automations: []
+  - id: verify
+    name: Verify
+    run: implement
+    auto_advance: false
+    automations:
+      - id: implement
+        name: Implement
+        uses: '@superplane/implement'
+      - id: kimchi-smoke
+        name: Kimchi smoke
+        uses: automations/smoke.yml
+  - id: done
+    name: Done
+    auto_advance: true
+    automations: []

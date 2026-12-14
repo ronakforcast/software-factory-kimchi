@@ -1,0 +1,13 @@
+apiVersion: v2
+kind: Automation
+name: Kimchi smoke
+agent:
+  skip_repository_checkout: true
+  skip_setup_commands: true
+triggers:
+  - uses: manual
+    run_context: [workspace]
+steps:
+  - name: Verify Kimchi inference
+    prompt: |
+      Reply with exactly: kimchi-superplane-ok
